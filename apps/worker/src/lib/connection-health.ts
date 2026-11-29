@@ -237,8 +237,8 @@ export async function runConnectionHealth(
     summary: !connection
       ? 'アカウント側の購読チェックがまだありません（「接続チェック」を実行してください）'
       : connection.webhook.state === 'ok'
-        ? `アカウント側の購読 OK（${connection.webhook.fields.join(', ')}）`
-        : `アカウント側の購読に不足: ${connection.webhook.missingFields.join(', ')}`,
+        ? connection.webhook.scope === 'page_installation' ? 'Pageへのアプリ登録 OK（Instagram受信項目はアプリ側の購読で確認）' : `アカウント側の購読 OK（${connection.webhook.fields.join(', ')}）`
+        : connection.webhook.message ?? `アカウント側の購読に不足: ${connection.webhook.missingFields.join(', ')}`,
     evidence: { fields: connection?.webhook.fields ?? [], missingFields: connection?.webhook.missingFields ?? [] },
     nextAction: connection?.webhook.state === 'missing'
       ? action('approve', '購読し直す（subscribed_apps）', { tool: 'check_account_connection', args: { accountId, resubscribe: true, confirm: true } })
@@ -369,3 +369,4 @@ export function summarizeNextActions(accounts: ConnectionHealthReport[]): Array<
 
 /** Standard webhook field ids are exposed for tests/tools. */
 export const CONNECTION_HEALTH_WEBHOOK_FIELDS = CHECK_ID_WEBHOOK_FIELDS;
+

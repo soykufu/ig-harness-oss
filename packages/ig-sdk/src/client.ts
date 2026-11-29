@@ -369,6 +369,24 @@ export class InstagramClient {
     return this.connectionType === 'facebook_login' && this.pageId ? this.pageId : this.igUserId;
   }
 
+  isPageLinked(): boolean {
+    return this.connectionType === 'facebook_login' && Boolean(this.pageId);
+  }
+
+  /** Page installation is distinct from Instagram object fields. Match the
+   * exact app; another installed app must never satisfy this account's check. */
+  async getPageAppSubscription(appId: string): Promise<{ installed: boolean; fields: string[] }> {
+    if (!this.isPageLinked() || !/^\d{1,64}$/.test(appId)) throw new Error('Page app identity is unavailable');
+    const json = await this.request<{ data?: Array<{ id?: string; subscribed_fields?: string[] }>; paging?: { next?: unknown } }>('GET', `/${encodeURIComponent(this.webhookNode())}/subscribed_apps`);
+    if (!Array.isArray(json.data) || json.paging?.next) throw new Error('Page subscription listing is incomplete');
+    const rows = json.data.filter(row => row.id === appId);
+    if (rows.length > 1) throw new Error('Page subscription identity is ambiguous');
+    if (!rows.length) return { installed: false, fields: [] };
+    const fields = rows[0]!.subscribed_fields;
+    if (!Array.isArray(fields) || fields.some(f => typeof f !== 'string' || !/^[a-z_]{1,64}$/.test(f)) || new Set(fields).size !== fields.length) throw new Error('Page subscription fields are unreadable');
+    return { installed: fields.length > 0, fields };
+  }
+
   /**
    * Required webhook fields for this connection type. Page-linked accounts
    * use the Page field set (`messaging_referrals`, no IG-only extras);
@@ -601,3 +619,4 @@ export class InstagramClient {
     return res.data?.[0] ?? { quota_usage: 0 };
   }
 }
+

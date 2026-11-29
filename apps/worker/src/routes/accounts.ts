@@ -17,7 +17,7 @@ import { requireRole } from '../middleware/role-guard.js';
 import { ensureDefaultAccount, getAccountClient } from '../lib/accounts.js';
 import { checkAccountConnection, loadConnectionReport, saveConnectionReport, type ConnectionReport } from '../lib/account-connection.js';
 import { loadTokenDebug } from '../lib/token-debug.js';
-import { checkAppWebhook, fixAppWebhook } from '../lib/app-webhook.js';
+import { checkAppWebhook, fixAppWebhook, resolveAppId } from '../lib/app-webhook.js';
 import { recordDeliveryFailure } from '../lib/delivery-failures.js';
 
 import type { Env } from '../index.js';
@@ -55,7 +55,8 @@ function serializeAccount(row: IgAccount) {
 async function runConnectionCheck(env: Env['Bindings'], account: IgAccount, subscribe: boolean): Promise<ConnectionReport | null> {
   try {
     const client = await getAccountClient(env, env.DB, account, { forHealthProbe: true, skipTokenRefresh: true });
-    const report = await checkAccountConnection(client, { subscribe });
+    const pageAppId = client.isPageLinked() ? await resolveAppId(env, env.DB, account.id) : null;
+    const report = await checkAccountConnection(client, { subscribe, pageAppId });
     await saveConnectionReport(env.DB, account.id, report);
     if (!report.ok) {
       const problems = [
@@ -269,3 +270,4 @@ accounts.post('/api/accounts/:id/subscribe-webhooks', requireRole('owner'), asyn
 });
 
 export { accounts };
+

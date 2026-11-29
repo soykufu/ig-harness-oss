@@ -9,11 +9,11 @@ export interface ConnectionReport {
   checkedAt: string;
   ok: boolean;
   profile: CheckResult & { username?: string | null };
-  webhook: CheckResult & { fields: string[]; missingFields: string[]; subscribedNow: boolean };
+  webhook: CheckResult & { fields: string[]; missingFields: string[]; subscribedNow: boolean; scope?: 'page_installation' };
   permissions: { comments: CheckResult; messages: CheckResult };
 }
 
-type ConnectionClient = Pick<InstagramClient, 'getMe' | 'subscribeApp' | 'getSubscribedFields' | 'probeConversations' | 'probeMediaComments' | 'getMyMedia' | 'requiredWebhookFields'>;
+type ConnectionClient = Pick<InstagramClient, 'getMe' | 'subscribeApp' | 'getSubscribedFields' | 'probeConversations' | 'probeMediaComments' | 'getMyMedia' | 'requiredWebhookFields'> & Partial<Pick<InstagramClient, 'isPageLinked' | 'getPageAppSubscription'>>;
 
 /** Permission-shaped Graph errors: (#10), (#3), (#200-299). */
 function isPermissionError(error: unknown): boolean {
@@ -31,7 +31,7 @@ function failed(error: unknown): CheckResult {
  * Read-mostly connection check. Only `subscribe: true` mutates Meta state
  * (POST /{ig-user-id}/subscribed_apps), and only for this account.
  */
-export async function checkAccountConnection(client: ConnectionClient, opts: { subscribe: boolean }): Promise<ConnectionReport> {
+export async function checkAccountConnection(client: ConnectionClient, opts: { subscribe: boolean; pageAppId?: string | null }): Promise<ConnectionReport> {
   const report: ConnectionReport = {
     checkedAt: new Date().toISOString(),
     ok: false,
@@ -48,6 +48,22 @@ export async function checkAccountConnection(client: ConnectionClient, opts: { s
   }
 
   let subscribeError: unknown;
+  if (client.isPageLinked?.()) {
+    // Meta requires an installed Page app with any Page field. Instagram
+    // messages/referrals belong to the app's Instagram object, not Messenger
+    // fields on this edge. App-side configuration is checked separately.
+    report.webhook.scope = 'page_installation';
+    try {
+      if (!opts.pageAppId || !client.getPageAppSubscription) throw new Error('アプリIDを確認できないためPage購読は未確認です');
+      const current = await client.getPageAppSubscription(opts.pageAppId);
+      if (!current.installed && opts.subscribe) {
+        const result = await client.subscribeApp([...new Set([...current.fields, 'name'])]);
+        report.webhook.subscribedNow = result?.success === true;
+      }
+      const after = opts.subscribe && !current.installed ? await client.getPageAppSubscription(opts.pageAppId) : current;
+      report.webhook = { ...report.webhook, fields: after.fields, missingFields: [], state: after.installed ? 'ok' : 'missing', message: after.installed ? 'Pageへのアプリ登録を確認しました。Instagram受信項目はアプリ側で確認します' : 'Pageに対象アプリが登録されていません' };
+    } catch (error) { report.webhook = { ...report.webhook, missingFields: [], ...failed(error) }; }
+  } else {
   if (opts.subscribe) {
     try {
       // subscribed_fields replaces the account's field list: keep extra
@@ -66,6 +82,7 @@ export async function checkAccountConnection(client: ConnectionClient, opts: { s
       message: missing.length ? `未購読: ${missing.join(', ')}${subscribeError ? `（購読の実行に失敗: ${failed(subscribeError).message}）` : ''}` : null };
   } catch (error) {
     report.webhook = { ...report.webhook, ...failed(subscribeError ?? error) };
+  }
   }
 
   try { await client.probeConversations(); report.permissions.messages = { state: 'ok' }; }
@@ -99,3 +116,4 @@ export function parseConnectionReport(value: string | undefined): ConnectionRepo
   if (!value) return null;
   try { return JSON.parse(value) as ConnectionReport; } catch { return null; }
 }
+
