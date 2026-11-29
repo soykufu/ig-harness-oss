@@ -99,7 +99,7 @@ export async function main(e=process.env){
   return boundedJson(await fetch(url,{method:post?'POST':'GET',headers:{Authorization:'Bearer '+token,...(post?{'Content-Type':'application/x-www-form-urlencoded'}:{})},...(post?{body:form.toString()}:{}),redirect:'error',signal:AbortSignal.timeout(20000)}));
  };
  const debug=async token=>(await graph('debug_token',APP+'|'+e.IG_META_APP_SECRET,{input_token:token})).data;
- return reconnectOnce({snapshot,
+ const outcome=await reconnectOnce({snapshot,
   inspect:async()=>{if(await readSetting('status')!=='prepared')fail('request_consumed');const sealed=JSON.parse(await readSetting('key')??'null'),payload=JSON.parse(await readSetting('payload')??'null');original=openTransfer(sealed,payload,e.IG_DATABASE_BACKUP_KEY);metadata=await debug(original);verifyDebug(metadata);return{verified:true,exchangeNeeded:metadata.expires_at-Math.floor(Date.now()/1000)<=7*86400};},
   claim:async()=>Boolean((await query("UPDATE integration_settings SET value='attempted' WHERE key=? AND value='prepared' RETURNING key",[keyName(request.id,'status')])).length),
   replaceCandidate:async candidate=>{if(!candidate.exchangeNeeded)return original;const exchanged=await graph('oauth/access_token',APP+'|'+e.IG_META_APP_SECRET,{grant_type:'fb_exchange_token',client_id:APP,client_secret:e.IG_META_APP_SECRET,fb_exchange_token:original},true);if(!tokenFormat(exchanged.access_token))fail('candidate_unverified');return exchanged.access_token;},
@@ -108,6 +108,11 @@ export async function main(e=process.env){
   verify:async before=>{if(JSON.stringify(before)!==JSON.stringify(await snapshot()))return{ok:false};const report=await app('/api/accounts/'+ACCOUNT+'/connection-check',{subscribe:false});const guard=await app('/api/delivery-guardrails?account_id='+ACCOUNT);if(report.profile?.state!=='ok'||guard?.paused!==true)return{ok:false};return{ok:true,paused:true,preparationLocked:true,profileVerified:true,messagingPermissionVerified:report.permissions?.messages?.state==='ok',webhookVerified:report.webhook?.state==='ok',commentsPermissionVerified:report.permissions?.comments?.state==='ok',records:426,followers:0};},
   complete:async()=>{await query("UPDATE integration_settings SET value='completed' WHERE key=? AND value='attempted'",[keyName(request.id,'status')]);},
  });
+ if(!outcome.ok&&metadata){
+  const now=Math.floor(Date.now()/1000);
+  outcome.tokenDiagnostics={valid:metadata.is_valid===true,appMatches:metadata.app_id===APP,type:metadata.type==='USER'?'USER':metadata.type==='PAGE'?'PAGE':'other',expiryKnown:Number.isSafeInteger(metadata.expires_at),expiryZero:metadata.expires_at===0,expiresWithin15Minutes:metadata.expires_at>0&&metadata.expires_at<=now+900,expiresBeyond61Days:metadata.expires_at>now+61*86400,dataAccessBeyond7Days:metadata.data_access_expires_at>now+7*86400,missingScopes:SCOPES.filter(s=>!metadata.scopes?.includes(s)),extraScopes:(metadata.scopes??[]).filter(s=>!SCOPES.includes(s)).map(s=>s==='public_profile'?s:'other')};
+ }
+ return outcome;
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){let result;try{result=await main();}catch{result={ok:false,state:'meta_reconnect_held',reason:'precondition_failed',credentialWriteAttempted:false,messagesSent:0,pauseReleased:false};}console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1;}
 
