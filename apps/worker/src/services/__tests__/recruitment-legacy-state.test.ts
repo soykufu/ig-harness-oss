@@ -4,6 +4,8 @@ import { testDatabase } from '../../test-utils/d1.js';
 import { sha256 } from '../../lib/security.js';
 import { evaluateLegacyRecord, readLegacyDecision, assertLegacyRecruitmentReadiness, LEGACY_BATCH } from '../recruitment-legacy-state.js';
 import { recruitmentMessageLifecycle } from '../recruitment-message-lifecycle.js';
+import { getAccountClient } from '../../lib/accounts.js';
+import { getIgAccountById } from '@ig-harness/db';
 const now=Date.parse('2026-11-29T03:00:00Z'), id='11111111-1111-4111-8111-111111111111';
 const close:(()=>void)[]=[];
 afterEach(()=>{while(close.length)close.pop()!();vi.unstubAllGlobals();});
@@ -58,4 +60,11 @@ it('blocks an actual SDK send before reservation or network even when the surrou
  const {sqlite,db}=await fixture();const fetch=vi.fn();vi.stubGlobal('fetch',fetch);
  const client=new InstagramClient({accessToken:'test',igUserId:'17841402028638204',appSecret:'test',messageLifecycle:recruitmentMessageLifecycle(db,'a',{key:'manual:test',ownerEpoch:'epoch'},async()=>{},()=>now)});
  await expect(client.sendText('12345','test')).rejects.toThrow('Legacy recruitment held');expect(fetch).not.toHaveBeenCalled();expect(sqlite.prepare('SELECT count(*) n FROM recruitment_outbound_operations').get()?.n).toBe(0);
+});
+it.each([undefined,'0','1'])('cannot bypass legacy suppression with ledger-enforcement flag %s',async flag=>{
+ const {sqlite,db}=await fixture();sqlite.exec("INSERT INTO integration_settings(key,value) VALUES('outbound_paused','0');");
+ const fetch=vi.fn();vi.stubGlobal('fetch',fetch);
+ const account=(await getIgAccountById(db,'a'))!;
+ const client=await getAccountClient({IG_USER_ID:'17841402028638204',IG_ACCESS_TOKEN:'test',RECRUITMENT_LEDGER_ENFORCEMENT:flag},db,account,{skipTokenRefresh:true,recruitmentOperation:{key:'manual:test',ownerEpoch:'epoch'}});
+ await expect(client.sendText('12345','test')).rejects.toThrow('Legacy recruitment held');expect(fetch).not.toHaveBeenCalled();
 });

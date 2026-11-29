@@ -23,6 +23,7 @@ import { refreshAccountTokenIfNeeded } from './ig-token.js';
 import { decorateWithPresence, assertOutboundAllowed, OutboundPausedError } from '../services/human-touch.js';
 import type { Env } from '../index.js';
 import { recruitmentMessageLifecycle } from '../services/recruitment-message-lifecycle.js';
+import { assertLegacyRecruitmentReadiness, LEGACY_IG_USER_ID } from '../services/recruitment-legacy-state.js';
 
 export type AccountEnv = CredentialEnv & {
   OUTBOUND_PREPARATION_LOCK?: string;
@@ -235,6 +236,12 @@ export async function getAccountClient(
     },
     beforeMutation:async({method,path,body})=>{
       await guard();
+      // Preparation currently leaves ledger enforcement disabled. Legacy
+      // suppression must remain mandatory independently of that optional flag.
+      if(account.ig_user_id===LEGACY_IG_USER_ID){
+        const recipient=(body as {recipient?:{id?:unknown}}|undefined)?.recipient?.id;
+        await assertLegacyRecruitmentReadiness(db,account.id,typeof recipient==='string'?recipient:'');
+      }
       if(env.RECRUITMENT_LEDGER_ENFORCEMENT==='1'&&(!path.endsWith('/messages')||!body||typeof body!=='object'||!('message' in body))){
         if(options.recruitmentOperation?.key.startsWith('comment-public:'))await assertRecruitmentPublicReplyReady(db,account.id,options.recruitmentOperation,{method,path,body});
         else throw Error('Recruitment mutation purpose is not connected');

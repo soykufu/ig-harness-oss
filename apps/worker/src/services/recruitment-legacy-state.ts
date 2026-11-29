@@ -2,7 +2,7 @@ import { sha256 } from '../lib/security.js';
 
 // This is the existing import, not a send authorization or a new owner epoch.
 export const LEGACY_BATCH = 'soykufu-legacy-20261129-b9c7d3123fc0';
-const IG_USER_ID = '17841402028638204';
+export const LEGACY_IG_USER_ID = '17841402028638204';
 export type LegacyKind = 'initial' | 'material' | 'monthly';
 export type LegacyDecision = {
   recommendation: 'hold' | 'already_done'; reasons: string[];
@@ -60,7 +60,7 @@ export async function readLegacyDecision(db: D1Database, accountId: string, igsi
 export async function assertLegacyRecruitmentReadiness(db: D1Database, accountId: string, igsid: string): Promise<void> {
   const account = await db.prepare('SELECT ig_user_id FROM ig_accounts WHERE id=?').bind(accountId).first<{ig_user_id: string}>();
   if (!account) throw Error('Recruitment account identity unavailable');
-  if (account.ig_user_id !== IG_USER_ID) return;
+  if (account.ig_user_id !== LEGACY_IG_USER_ID) return;
   // No operation currently carries a reviewed initial/material/monthly purpose.
   // Reading this evidence is required; no result from this reader is sendable.
   const decision = await readLegacyDecision(db, accountId, igsid, 'material');
