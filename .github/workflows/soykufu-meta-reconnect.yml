@@ -1,0 +1,32 @@
+name: SOY-KUFU encrypted Meta reconnection while stopped
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/soykufu-meta-reconnect.yml'
+      - 'scripts/meta-reconnect-request.json'
+permissions:
+  contents: read
+concurrency:
+  group: soykufu-existing-stopped-admin
+  cancel-in-progress: false
+jobs:
+  reconnect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Validate the encrypted transfer and once-only mutation boundary
+        run: node --test scripts/stopped-meta-reconnect.test.mjs
+      - name: Prepare or consume the private encrypted transfer
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          IG_HARNESS_API_KEY: ${{ secrets.IG_HARNESS_API_KEY }}
+          IG_META_APP_SECRET: ${{ secrets.IG_META_APP_SECRET }}
+          IG_DATABASE_BACKUP_KEY: ${{ secrets.IG_DATABASE_BACKUP_KEY }}
+        run: node scripts/stopped-meta-reconnect.mjs
+
