@@ -1,4 +1,5 @@
 import {sha256} from '../lib/security.js';
+import {assertLegacyRecruitmentReadiness} from './recruitment-legacy-state.js';
 import {assertRecruitmentBusinessState} from './recruitment-business-state.js';
 import {assertNoRecruitmentInboundHold} from './recruitment-inbound-holds.js';
 
@@ -43,6 +44,7 @@ async function state(db:D1Database,accountId:string,jobId:string,status:string|n
  const row=await db.prepare(READY).bind(...bindings(accountId,jobId,status,now)).first<Ready>();
  const hour=new Date(now+9*3600000).getUTCHours();
  if(!row||hour<8||hour>=21||!row.reply_text?.trim()||!['thread','mention'].includes(row.reply_mode??'')||!/^[A-Za-z0-9_-]{1,200}$/.test(row.comment_id)||(row.reply_mode==='mention'&&!/^[A-Za-z0-9_-]{1,200}$/.test(row.media_id??'')))throw Error('Public reply requires reconciliation');
+ await assertLegacyRecruitmentReadiness(db,accountId,row.igsid);
  assertRecruitmentBusinessState(row.metadata,row.owner_epoch,now);
  await assertNoRecruitmentInboundHold(db,accountId,row.igsid);
  return row;
