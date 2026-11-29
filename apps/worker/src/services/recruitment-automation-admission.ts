@@ -1,6 +1,7 @@
 import {assertRecruitmentBusinessState} from './recruitment-business-state.js';
 import {assertNoRecruitmentInboundHold,recruitmentSubjectHash} from './recruitment-inbound-holds.js';
 import {messagingEligibility} from './messaging-window.js';
+import {assertLegacyRecruitmentReadiness} from './recruitment-legacy-state.js';
 export function isRecruitmentDeliveryWindow(now=Date.now()){
  const hour=new Date(now+9*3600000).getUTCHours();return hour>=8&&hour<21;
 }
@@ -22,6 +23,7 @@ export async function assertRecruitmentAutomationAdmission(db:D1Database,account
  AND NOT EXISTS(SELECT 1 FROM recruitment_gate_cta_operations WHERE account_id=f.account_id AND (state='uncertain' OR (state='claimed' AND (claimed_at_ms<=? OR claimed_at_ms>? OR owner_epoch!=c.owner_epoch))))`)
  .bind(now-60000,now,followerId,accountId,now,now-60000,now-60000,now,now-60000,now,now-60000,now).first<{igsid:string;metadata:string;owner_epoch:string}>();
  if(!row||await messagingEligibility(db,followerId,accountId,now)!=='eligible')throw Error('Automatic recruitment action requires reconciliation');
+ await assertLegacyRecruitmentReadiness(db,accountId,row.igsid);
  assertRecruitmentBusinessState(row.metadata,row.owner_epoch,now);await assertNoRecruitmentInboundHold(db,accountId,row.igsid);
  return{accountId,metadata:row.metadata,ownerEpoch:row.owner_epoch,subjectHash:await recruitmentSubjectHash(accountId,row.igsid)};
 }

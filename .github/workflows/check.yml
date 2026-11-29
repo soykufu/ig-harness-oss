@@ -15,6 +15,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: node --test scripts/soykufu-recruitment-policy.test.mjs
+      - run: pnpm test:legacy-preview
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:versions
       - run: pnpm check:migrations

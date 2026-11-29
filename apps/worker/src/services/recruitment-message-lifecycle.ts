@@ -12,6 +12,7 @@ import type { MessageLifecycle } from '@ig-harness/ig-sdk';
 import { reserveRecruitmentOutbound, acknowledgeRecruitmentOutbound, markRecruitmentOutboundUncertain, assertRecruitmentReservationReady } from './recruitment-outbound-ledger.js';
 import { assertNoRecruitmentInboundHold } from './recruitment-inbound-holds.js';
 import { messagingEligibility } from './messaging-window.js';
+import { assertLegacyRecruitmentReadiness } from './recruitment-legacy-state.js';
 
 /** Each client belongs to ONE durable operation. Rich blocks get distinct
  * slots; a recreated client starts at slot 0, which cannot be replayed.
@@ -31,6 +32,7 @@ export function recruitmentMessageLifecycle(db: D1Database, accountId: string,
       inFlight = true;
       try {
         await guard();
+        if (payload.recipient?.id) await assertLegacyRecruitmentReadiness(db, accountId, payload.recipient.id);
         if(operation.key.startsWith('gate-followup:')&&!operation.gateFollowup)throw Error('Gate follow-up purpose required');
         if((operation.key.startsWith('gate-reward:')||operation.key.startsWith('gate-reminder:'))&&!operation.gatePostback)throw Error('Gate postback purpose required');
         if(operation.key.startsWith('gate-cta:')&&!operation.gateCta)throw Error('Gate CTA purpose required');
@@ -70,6 +72,7 @@ export function recruitmentMessageLifecycle(db: D1Database, accountId: string,
       // Ordinary DMs cannot gain a 24h window from an outgoing/manual echo.
       // Private replies use comment IDs and keep their separate policy path.
       if (expectedRecipient) {
+        await assertLegacyRecruitmentReadiness(db, accountId, expectedRecipient);
         const follower = await db.prepare('SELECT id,metadata FROM followers WHERE account_id=? AND igsid=?').bind(accountId,expectedRecipient).first<{id:number;metadata:string}>();
         if (!follower || await messagingEligibility(db,follower.id,accountId,nowMs)!=='eligible') throw new Error('Recruitment recipient is not eligible');
         if(operation.richTest){if(operation.richTest.followerId!==follower.id)throw Error('Rich test recipient changed');await assertRecruitmentRichTestReady(db,accountId,operation,operation.richTest,nowMs);}
@@ -87,6 +90,7 @@ export function recruitmentMessageLifecycle(db: D1Database, accountId: string,
         }
       } else if(expectedCommentId) {
         expectedRecipient=await assertRecruitmentPrivateReplyReady(db,accountId,expectedCommentId,operation,nowMs);
+        await assertLegacyRecruitmentReadiness(db,accountId,expectedRecipient);
       } else { throw new Error('Recruitment recipient identity missing'); }
     },
     async acknowledged(ticket, response) {
