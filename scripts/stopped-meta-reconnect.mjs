@@ -170,8 +170,16 @@ export async function main(e=process.env){
   };
   const subscribed=await subscription();
   if(request.phase==='subscription_audit'){
+   const appSubscriptions=await graph(APP+'/subscriptions',APP+'|'+e.IG_META_APP_SECRET);
+   if(!Array.isArray(appSubscriptions.data))fail('provider_failed');
+   const instagram=appSubscriptions.data.filter(row=>row.object==='instagram');
+   if(instagram.length>1)fail('provider_failed');
+   const igFields=(instagram[0]?.fields??[]).map(f=>typeof f==='string'?f:f.name);
+   if(igFields.some(f=>typeof f!=='string'||!/^[a-z_]{1,64}$/.test(f)))fail('provider_failed');
+   const instagramAppSubscription={active:instagram[0]?.active===true,callbackMatches:instagram[0]?.callback_url===ORIGIN+'/webhook',fields:igFields.sort(),requiredMessagingFieldsPresent:['messages','messaging_postbacks','messaging_referral'].every(f=>igFields.includes(f))};
    const cached=await app('/api/accounts/'+ACCOUNT+'/connection');const status=await readSetting('subscription');
-   return{ok:true,state:'meta_subscription_audited_stopped',appSubscribed:subscribed.appSubscribed,fieldsVerified:subscribed.fieldsVerified,subscribedFields:subscribed.fields,missingFields:subscribed.missing,previousAttemptState:['writing','completed'].includes(status)?status:'none',cachedWebhookState:['ok','missing','error','skipped'].includes(cached?.webhook?.state)?cached.webhook.state:'unknown',cachedWebhookCode:Number(cached?.webhook?.message?.match(/code (\d+)/)?.[1])||null,messagesSent:0,pauseReleased:false};
+   if(JSON.stringify(await snapshot())!==JSON.stringify(initialSnapshot))fail('baseline_changed');
+   return{ok:true,state:'meta_subscription_audited_stopped',appSubscribed:subscribed.appSubscribed,fieldsVerified:subscribed.fieldsVerified,subscribedFields:subscribed.fields,missingFields:subscribed.missing,instagramAppSubscription,previousAttemptState:['writing','completed'].includes(status)?status:'none',cachedWebhookState:['ok','missing','error','skipped'].includes(cached?.webhook?.state)?cached.webhook.state:'unknown',cachedWebhookCode:Number(cached?.webhook?.message?.match(/code (\d+)/)?.[1])||null,messagesSent:0,pauseReleased:false};
   }
   if(request.phase==='restore_webhook'){
    if(!subscribed.fieldsVerified)fail('subscription_fields_unverified');
