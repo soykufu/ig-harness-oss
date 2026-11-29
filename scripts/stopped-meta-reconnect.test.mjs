@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {publicEncrypt,createPublicKey,constants,randomUUID} from 'node:crypto';
-import {prepareTransfer,openTransfer,reencryptTransfer,verifyDebug,verifyReplacementMetadata,selectVerifiedPage,reconnectOnce} from './stopped-meta-reconnect.mjs';
+import {prepareTransfer,openTransfer,reencryptTransfer,sealCandidate,openCandidate,verifyDebug,verifyReplacementMetadata,selectVerifiedPage,reconnectOnce} from './stopped-meta-reconnect.mjs';
 import {encryptTransferToken} from './rsa-transfer-public.mjs';
 const secret='ab'.repeat(32),now=1795960800000;
 test('only encrypted private key persists; native RSA encryption round trip',()=>{
@@ -27,6 +27,7 @@ test('wrong app, missing or expanded permission and expired token never authoriz
  assert(verifyDebug({...metadata,scopes:[...scopes,'public_profile']},2000000000));
  for(const patch of [{app_id:'other'},{scopes:scopes.slice(1)},{scopes:[...scopes,'email']},{expires_at:2000000010},{type:'PAGE'}])assert.throws(()=>verifyDebug({...metadata,...patch},2000000000));
 });
+test('exchanged candidate is recoverable only with matching private key, ID and live expiry',()=>{const id=randomUUID(),token='EAA'+'x'.repeat(180),value={token,metadata,baseline:{paused:true}},sealed=sealCandidate(value,secret,id,now);assert.deepEqual(openCandidate(sealed,secret,id,now),value);assert(!JSON.stringify(sealed).includes(token));assert.throws(()=>openCandidate(sealed,secret,randomUUID(),now));assert.throws(()=>openCandidate(sealed,secret,id,now+7200000));});
 test('replacement preserves absent non-asset targets and rejects changed assets',()=>{
  const before={...metadata,granular_scopes:[{scope:'business_management'},{scope:'pages_show_list',target_ids:['123']}]};
  const after={...before,expires_at:2000000000+50*86400};assert(verifyReplacementMetadata(before,after,2000000000));

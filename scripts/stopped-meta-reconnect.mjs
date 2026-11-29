@@ -42,6 +42,15 @@ export function reencryptTransfer(sealed,payload,secret,next,now=Date.now()){
  const publicKey=createPublicKey({format:'jwk',key:{kty:'RSA',n:Buffer.from(p.modulusHex,'hex').toString('base64url'),e:Buffer.from(p.exponentHex,'hex').toString('base64url')}});
  return{id:p.id,ciphertext:publicEncrypt({key:publicKey,padding:constants.RSA_PKCS1_PADDING},Buffer.from(token)).toString('hex')};
 }
+export function sealCandidate(value,secret,id,now=Date.now()){
+ const salt=randomBytes(32),iv=randomBytes(12),expiresAt=now+2*3600000;
+ const cipher=createCipheriv('aes-256-gcm',wrappingKey(secret,salt),iv);cipher.setAAD(Buffer.from(id+':candidate:'+expiresAt));
+ const ciphertext=Buffer.concat([cipher.update(JSON.stringify(value)),cipher.final()]);
+ return{id,expiresAt,salt:salt.toString('hex'),iv:iv.toString('hex'),tag:cipher.getAuthTag().toString('hex'),ciphertext:ciphertext.toString('hex')};
+}
+export function openCandidate(value,secret,id,now=Date.now()){
+ try{if(!uuid(id)||value?.id!==id||!Number.isSafeInteger(value.expiresAt)||now>=value.expiresAt||value.expiresAt>now+7200000)fail('transfer_unverified');const d=createDecipheriv('aes-256-gcm',wrappingKey(secret,Buffer.from(value.salt,'hex')),Buffer.from(value.iv,'hex'));d.setAAD(Buffer.from(id+':candidate:'+value.expiresAt));d.setAuthTag(Buffer.from(value.tag,'hex'));const result=JSON.parse(Buffer.concat([d.update(Buffer.from(value.ciphertext,'hex')),d.final()]).toString('utf8'));if(!tokenFormat(result.token))fail('transfer_unverified');return result;}catch{fail('transfer_unverified');}
+}
 export function verifyDebug(data,now=Math.floor(Date.now()/1000)){
  // Facebook Login adds its standard public_profile grant to the six explicit
  // requested permissions. It was shown in the user's approved login dialog.
@@ -97,7 +106,7 @@ async function boundedJson(response){
 export async function main(e=process.env){
  if(e.GITHUB_ACTIONS!=='true'||e.GITHUB_REPOSITORY!=='soykufu/ig-harness-oss'||e.GITHUB_REF!=='refs/heads/main'||!['push','workflow_dispatch'].includes(e.GITHUB_EVENT_NAME)||!e.CLOUDFLARE_API_TOKEN||!e.IG_HARNESS_API_KEY||!e.IG_META_APP_SECRET)fail('official_runner_required');
  const request=JSON.parse(await readFile(new URL('./meta-reconnect-request.json',import.meta.url),'utf8'));
- if(!uuid(request.id)||!['prepare','apply'].includes(request.phase))fail('request_invalid');
+ if(!uuid(request.id)||!['prepare','apply','resume'].includes(request.phase))fail('request_invalid');
  const cf=async(path,init={})=>{const body=await boundedJson(await fetch('https://api.cloudflare.com/client/v4'+path,{...init,headers:{Authorization:'Bearer '+e.CLOUDFLARE_API_TOKEN,...init.headers},redirect:'error',signal:AbortSignal.timeout(20000)}));if(body.success!==true)fail('provider_failed');return body.result;};
  const query=async(sql,params=[])=>{const r=await cf(`/accounts/${A}/d1/database/${D}/query`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sql,params})});if(r[0]?.success===false)fail('provider_failed');return r[0]?.results??[];};
  const readSetting=async kind=>(await query('SELECT value FROM integration_settings WHERE key=?',[keyName(request.id,kind)]))[0]?.value;
@@ -107,12 +116,13 @@ export async function main(e=process.env){
   if(!runtime.deploymentStable||!runtime.preparationLockVerified||!runtime.extraFlagsVerified||!runtime.deployedBindingsVerified||runtime.deploymentFingerprint!==FINGERPRINT)fail('runtime_unverified');
   const row=(await query("SELECT (SELECT value FROM integration_settings WHERE key='outbound_paused') AS paused,(SELECT COUNT(*) FROM ig_accounts) AS accounts,(SELECT COUNT(*) FROM followers) AS followers,(SELECT COUNT(*) FROM recruitment_legacy_staging) AS staged,(SELECT SUM(may_send) FROM recruitment_legacy_staging) AS grants"))[0];
   if(row?.paused!=='1'||row.accounts!==1||row.followers!==0||row.staged!==426||row.grants!==0)fail('runtime_unverified');
+  const credentials=await query('SELECT access_token FROM ig_accounts WHERE id=?',[ACCOUNT]);
   const rows=await query('SELECT id,ig_user_id,username,is_active,is_default,connection_type,page_id,app_secret,verify_token FROM ig_accounts');
   if(rows[0]?.id!==ACCOUNT||rows[0]?.ig_user_id!==IG||rows[0]?.page_id!==PAGE||rows[0]?.connection_type!=='facebook_login')fail('runtime_unverified');
   const payloads=await query('SELECT crm_id,payload_sha256,may_send FROM recruitment_legacy_staging ORDER BY source_row');
-  return{runtime:runtime.deploymentFingerprint,state:row,accountSha:sha(JSON.stringify(rows)),stagingSha:sha(JSON.stringify(payloads))};
+  return{runtime:runtime.deploymentFingerprint,state:row,accountSha:sha(JSON.stringify(rows)),stagingSha:sha(JSON.stringify(payloads)),credentialSha:sha(JSON.stringify(credentials))};
  };
- await snapshot();
+ const initialSnapshot=await snapshot();
  if(request.phase==='prepare'){
   if(await readSetting('key')!==undefined||await readSetting('status')!==undefined)fail('request_exists');
   const prepared=prepareTransfer(e.IG_DATABASE_BACKUP_KEY,request.id);
@@ -129,7 +139,7 @@ export async function main(e=process.env){
   }
   return{ok:true,state:'meta_transfer_prepared',...prepared.publicTransfer,privateKeyEncrypted:true,encryptedPayloadReady,messagesSent:0,pauseReleased:false,productionCredentialUpdated:false};
  }
- let original,metadata,pageToken,replacementDiagnostics;
+ let original,metadata,pageToken,replacementDiagnostics,afterMetadata,cached;
  const graph=async(path,token,params={},post=false)=>{
   const url=new URL('https://graph.facebook.com/v25.0/'+path);
   const form=new URLSearchParams(params);form.set('appsecret_proof',createHmac('sha256',e.IG_META_APP_SECRET).update(token).digest('hex'));
@@ -138,19 +148,20 @@ export async function main(e=process.env){
  };
  const debug=async token=>(await graph('debug_token',APP+'|'+e.IG_META_APP_SECRET,{input_token:token})).data;
  const outcome=await reconnectOnce({snapshot,
-  inspect:async()=>{if(await readSetting('status')!=='prepared')fail('request_consumed');const sealed=JSON.parse(await readSetting('key')??'null'),payload=JSON.parse(await readSetting('payload')??'null');original=openTransfer(sealed,payload,e.IG_DATABASE_BACKUP_KEY);metadata=await debug(original);verifyDebug(metadata);return{verified:true,exchangeNeeded:metadata.expires_at-Math.floor(Date.now()/1000)<=7*86400};},
-  claim:async()=>Boolean((await query("UPDATE integration_settings SET value='attempted' WHERE key=? AND value='prepared' RETURNING key",[keyName(request.id,'status')])).length),
-  replaceCandidate:async candidate=>{if(!candidate.exchangeNeeded)return original;const exchanged=await graph('oauth/access_token',APP+'|'+e.IG_META_APP_SECRET,{grant_type:'fb_exchange_token',client_id:APP,client_secret:e.IG_META_APP_SECRET,fb_exchange_token:original},true);if(!tokenFormat(exchanged.access_token))fail('candidate_unverified');return exchanged.access_token;},
-  verifyCandidate:async token=>{const after=await debug(token);verifyDebug(after);replacementDiagnostics={sameSubject:metadata.user_id===after.user_id,lifetimeExtended:after.expires_at>metadata.expires_at,longerThan7Days:after.expires_at>Math.floor(Date.now()/1000)+7*86400,sameDataAccessExpiry:metadata.data_access_expires_at===after.data_access_expires_at,beforeGranularWithoutTargets:metadata.granular_scopes?.filter(r=>r.target_ids===undefined).length??null,afterGranularWithoutTargets:after.granular_scopes?.filter(r=>r.target_ids===undefined).length??null};if(metadata.expires_at-Math.floor(Date.now()/1000)<=7*86400)verifyReplacementMetadata(metadata,after);if(metadata.user_id!==after.user_id)fail('candidate_unverified');const pages=await graph('me/accounts',token,{fields:'id,instagram_business_account{id,username},access_token',limit:'10'});replacementDiagnostics.pageCount=pages.data?.length??null;replacementDiagnostics.targetPageMatches=pages.data?.filter(p=>p.id===PAGE).length??0;pageToken=selectVerifiedPage(pages);return true;},
-  update:async()=>{const response=await boundedJson(await fetch(ORIGIN+'/api/accounts/'+ACCOUNT,{method:'PATCH',headers:{Authorization:'Bearer '+e.IG_HARNESS_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({accessToken:pageToken,connectionType:'facebook_login'}),redirect:'error',signal:AbortSignal.timeout(25000)}));return response.success===true&&response.data?.id===ACCOUNT&&response.data?.igUserId===IG&&response.data?.pageId===PAGE;},
-  verify:async before=>{if(JSON.stringify(before)!==JSON.stringify(await snapshot()))return{ok:false};const report=await app('/api/accounts/'+ACCOUNT+'/connection-check',{subscribe:false});const guard=await app('/api/delivery-guardrails?account_id='+ACCOUNT);if(report.profile?.state!=='ok'||guard?.paused!==true)return{ok:false};return{ok:true,paused:true,preparationLocked:true,profileVerified:true,messagingPermissionVerified:report.permissions?.messages?.state==='ok',webhookVerified:report.webhook?.state==='ok',commentsPermissionVerified:report.permissions?.comments?.state==='ok',records:426,followers:0};},
-  complete:async()=>{await query("UPDATE integration_settings SET value='completed' WHERE key=? AND value='attempted'",[keyName(request.id,'status')]);},
+  inspect:async()=>{if(request.phase==='resume'){if(await readSetting('status')!=='candidate')fail('request_consumed');cached=openCandidate(JSON.parse(await readSetting('candidate')??'null'),e.IG_DATABASE_BACKUP_KEY,request.id);if(JSON.stringify(cached.baseline)!==JSON.stringify(initialSnapshot))fail('baseline_changed');metadata=cached.metadata;return{verified:true,exchangeNeeded:false};}if(await readSetting('status')!=='prepared')fail('request_consumed');const sealed=JSON.parse(await readSetting('key')??'null'),payload=JSON.parse(await readSetting('payload')??'null');original=openTransfer(sealed,payload,e.IG_DATABASE_BACKUP_KEY);metadata=await debug(original);verifyDebug(metadata);return{verified:true,exchangeNeeded:metadata.expires_at-Math.floor(Date.now()/1000)<=7*86400};},
+  claim:async()=>request.phase==='resume'?await readSetting('status')==='candidate':Boolean((await query("UPDATE integration_settings SET value='attempted' WHERE key=? AND value='prepared' RETURNING key",[keyName(request.id,'status')])).length),
+  replaceCandidate:async candidate=>{if(cached)return cached.token;let token=original;if(candidate.exchangeNeeded){const exchanged=await graph('oauth/access_token',APP+'|'+e.IG_META_APP_SECRET,{grant_type:'fb_exchange_token',client_id:APP,client_secret:e.IG_META_APP_SECRET,fb_exchange_token:original},true);if(!tokenFormat(exchanged.access_token))fail('candidate_unverified');token=exchanged.access_token;}const sealed=sealCandidate({token,metadata,baseline:initialSnapshot},e.IG_DATABASE_BACKUP_KEY,request.id);await query('INSERT INTO integration_settings(key,value) VALUES(?,?)',[keyName(request.id,'candidate'),JSON.stringify(sealed)]);await query("UPDATE integration_settings SET value='candidate' WHERE key=? AND value='attempted'",[keyName(request.id,'status')]);if(await readSetting('status')!=='candidate')fail('provider_failed');return token;},
+  verifyCandidate:async token=>{const after=await debug(token);afterMetadata=after;replacementDiagnostics={sameSubject:metadata.user_id===after.user_id,lifetimeExtended:after.expires_at>metadata.expires_at,longerThan7Days:after.expires_at>Math.floor(Date.now()/1000)+7*86400,sameDataAccessExpiry:metadata.data_access_expires_at===after.data_access_expires_at,beforeGranularWithoutTargets:metadata.granular_scopes?.filter(r=>r.target_ids===undefined).length??null,afterGranularWithoutTargets:after.granular_scopes?.filter(r=>r.target_ids===undefined).length??null};verifyDebug(after);if(metadata.expires_at-Math.floor(Date.now()/1000)<=7*86400)verifyReplacementMetadata(metadata,after);if(metadata.user_id!==after.user_id)fail('candidate_unverified');const pages=await graph('me/accounts',token,{fields:'id,instagram_business_account{id,username},access_token',limit:'10'});replacementDiagnostics.pageCount=pages.data?.length??null;replacementDiagnostics.targetPageMatches=pages.data?.filter(p=>p.id===PAGE).length??0;pageToken=selectVerifiedPage(pages);return true;},
+  update:async()=>{if(!(await query("UPDATE integration_settings SET value='writing' WHERE key=? AND value='candidate' RETURNING key",[keyName(request.id,'status')])).length)fail('request_consumed');const response=await boundedJson(await fetch(ORIGIN+'/api/accounts/'+ACCOUNT,{method:'PATCH',headers:{Authorization:'Bearer '+e.IG_HARNESS_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({accessToken:pageToken,connectionType:'facebook_login'}),redirect:'error',signal:AbortSignal.timeout(25000)}));return response.success===true&&response.data?.id===ACCOUNT&&response.data?.igUserId===IG&&response.data?.pageId===PAGE;},
+  verify:async before=>{const after=await snapshot();const {credentialSha:oldCredential,...oldState}=before,{credentialSha:newCredential,...newState}=after;if(JSON.stringify(oldState)!==JSON.stringify(newState)||oldCredential===newCredential)return{ok:false};const report=await app('/api/accounts/'+ACCOUNT+'/connection-check',{subscribe:false});const guard=await app('/api/delivery-guardrails?account_id='+ACCOUNT);if(report.profile?.state!=='ok'||guard?.paused!==true)return{ok:false};return{ok:true,paused:true,preparationLocked:true,profileVerified:true,messagingPermissionVerified:report.permissions?.messages?.state==='ok',webhookVerified:report.webhook?.state==='ok',commentsPermissionVerified:report.permissions?.comments?.state==='ok',records:426,followers:0};},
+  complete:async()=>{await query("UPDATE integration_settings SET value='completed' WHERE key=? AND value='writing'",[keyName(request.id,'status')]);},
  });
  if(!outcome.ok&&metadata){
   const now=Math.floor(Date.now()/1000);
   outcome.tokenDiagnostics={valid:metadata.is_valid===true,appMatches:metadata.app_id===APP,type:metadata.type==='USER'?'USER':metadata.type==='PAGE'?'PAGE':'other',expiryKnown:Number.isSafeInteger(metadata.expires_at),expiryZero:metadata.expires_at===0,expiresWithin15Minutes:metadata.expires_at>0&&metadata.expires_at<=now+900,expiresBeyond61Days:metadata.expires_at>now+61*86400,dataAccessBeyond7Days:metadata.data_access_expires_at>now+7*86400,missingScopes:SCOPES.filter(s=>!metadata.scopes?.includes(s)),extraScopes:(metadata.scopes??[]).filter(s=>!SCOPES.includes(s)).map(s=>s==='public_profile'?s:'other')};
  }
  if(!outcome.ok&&replacementDiagnostics)outcome.replacementDiagnostics=replacementDiagnostics;
+ if(!outcome.ok&&afterMetadata){const now=Math.floor(Date.now()/1000);outcome.afterTokenDiagnostics={valid:afterMetadata.is_valid===true,appMatches:afterMetadata.app_id===APP,type:afterMetadata.type==='USER'?'USER':afterMetadata.type==='PAGE'?'PAGE':'other',expiryZero:afterMetadata.expires_at===0,expiresWithin15Minutes:afterMetadata.expires_at>0&&afterMetadata.expires_at<=now+900,expiresBeyond61Days:afterMetadata.expires_at>now+61*86400,dataAccessBeyond7Days:afterMetadata.data_access_expires_at>now+7*86400,missingScopes:SCOPES.filter(s=>!afterMetadata.scopes?.includes(s)),extraScopes:(afterMetadata.scopes??[]).filter(s=>!SCOPES.includes(s)).map(s=>s==='public_profile'?s:'other')};}
  return outcome;
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){let result;try{result=await main();}catch{result={ok:false,state:'meta_reconnect_held',reason:'precondition_failed',credentialWriteAttempted:false,messagesSent:0,pauseReleased:false};}console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1;}
