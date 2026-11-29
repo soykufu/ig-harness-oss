@@ -31,6 +31,8 @@ test('exchanged candidate is recoverable only with matching private key, ID and 
 test('replacement preserves absent non-asset targets and rejects changed assets',()=>{
  const before={...metadata,granular_scopes:[{scope:'business_management'},{scope:'pages_show_list',target_ids:['123']}]};
  const after={...before,expires_at:2000000000+50*86400};assert(verifyReplacementMetadata(before,after,2000000000));
+ assert(verifyReplacementMetadata(before,{...after,expires_at:0},2000000000));
+ assert.throws(()=>verifyDebug({...metadata,expires_at:0},2000000000));
  assert.throws(()=>verifyReplacementMetadata(before,{...after,granular_scopes:[{scope:'business_management'},{scope:'pages_show_list',target_ids:['456']}]},2000000000));
  assert.throws(()=>verifyReplacementMetadata(before,{...after,data_access_expires_at:after.data_access_expires_at+1},2000000000));
 });
