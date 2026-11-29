@@ -21,6 +21,7 @@ const scopes=['business_management','instagram_basic','instagram_manage_messages
 const metadata={is_valid:true,app_id:'2224712165014101',type:'USER',user_id:'private-subject',expires_at:2000003600,data_access_expires_at:2000900000,scopes};
 test('wrong app, missing or expanded permission and expired token never authorize',()=>{
  assert(verifyDebug(metadata,2000000000));
+ assert(verifyDebug({...metadata,scopes:[...scopes,'public_profile']},2000000000));
  for(const patch of [{app_id:'other'},{scopes:scopes.slice(1)},{scopes:[...scopes,'email']},{expires_at:2000000010},{type:'PAGE'}])assert.throws(()=>verifyDebug({...metadata,...patch},2000000000));
 });
 function fixture(overrides={}){const calls=[];const io={snapshot:async()=>({paused:true}),inspect:async()=>({verified:true,exchangeNeeded:true}),claim:async()=>true,replaceCandidate:async()=>({private:true}),verifyCandidate:async()=>true,update:async()=>{calls.push('update');return true;},verify:async()=>({ok:true,paused:true}),complete:async()=>{calls.push('complete');},...overrides};return{io,calls};}

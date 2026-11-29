@@ -39,7 +39,10 @@ export function openTransfer(sealed,payload,secret,now=Date.now()){
  }catch{fail('transfer_unverified');}
 }
 export function verifyDebug(data,now=Math.floor(Date.now()/1000)){
- if(data?.is_valid!==true||data.app_id!==APP||data.type!=='USER'||typeof data.user_id!=='string'||!data.user_id||!Number.isSafeInteger(data.expires_at)||data.expires_at<=now+900||data.expires_at>now+61*86400||!Number.isSafeInteger(data.data_access_expires_at)||data.data_access_expires_at<=now+7*86400||JSON.stringify([...(data.scopes??[])].sort())!==JSON.stringify(SCOPES))fail('token_metadata_unverified');
+ // Facebook Login adds its standard public_profile grant to the six explicit
+ // requested permissions. It was shown in the user's approved login dialog.
+ const explicit=(data?.scopes??[]).filter(s=>s!=='public_profile');
+ if(data?.is_valid!==true||data.app_id!==APP||data.type!=='USER'||typeof data.user_id!=='string'||!data.user_id||!Number.isSafeInteger(data.expires_at)||data.expires_at<=now+900||data.expires_at>now+61*86400||!Number.isSafeInteger(data.data_access_expires_at)||data.data_access_expires_at<=now+7*86400||!Array.isArray(data.scopes)||new Set(data.scopes).size!==data.scopes.length||JSON.stringify([...explicit].sort())!==JSON.stringify(SCOPES))fail('token_metadata_unverified');
  return true;
 }
 export async function reconnectOnce(io){
