@@ -2,7 +2,6 @@ import {createCipheriv,createDecipheriv,generateKeyPairSync,hkdfSync,randomBytes
 import {readFile} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
 import {readStoppedRuntimeSnapshot,isStoppedRuntimeReadPath} from './stopped-runtime-snapshot.mjs';
-import {assessMetaTokenReplacement} from './soykufu-meta-pair-readonly.mjs';
 const A='e76a3f504309ca9289d8dfa3ee504502',D='e55c3b84-ea9a-48fd-a7a3-08253089d295';
 const ACCOUNT='25778413-9bf0-4009-ab16-1922a77f8870',APP='2224712165014101',PAGE='1632563283635095',IG='17841402028638204';
 const ORIGIN='https://soykufu-ig-harness-20261119.soykufu.workers.dev';
@@ -43,6 +42,22 @@ export function verifyDebug(data,now=Math.floor(Date.now()/1000)){
  // requested permissions. It was shown in the user's approved login dialog.
  const explicit=(data?.scopes??[]).filter(s=>s!=='public_profile');
  if(data?.is_valid!==true||data.app_id!==APP||data.type!=='USER'||typeof data.user_id!=='string'||!data.user_id||!Number.isSafeInteger(data.expires_at)||data.expires_at<=now+900||data.expires_at>now+61*86400||!Number.isSafeInteger(data.data_access_expires_at)||data.data_access_expires_at<=now+7*86400||!Array.isArray(data.scopes)||new Set(data.scopes).size!==data.scopes.length||JSON.stringify([...explicit].sort())!==JSON.stringify(SCOPES))fail('token_metadata_unverified');
+ return true;
+}
+export function verifyReplacementMetadata(before,after,now=Math.floor(Date.now()/1000)){
+ verifyDebug(before,now);verifyDebug(after,now);
+ const granular=value=>{
+  if(!Array.isArray(value))fail('candidate_unverified');const seen=new Set();
+  return value.map(row=>{
+   if(!row||![...SCOPES,'public_profile'].includes(row.scope)||seen.has(row.scope))fail('candidate_unverified');seen.add(row.scope);
+   // Meta legitimately omits target_ids for non-asset-specific permissions.
+   // Preserve that absence; never replace it with an inferred asset list.
+   if(row.target_ids===undefined)return[row.scope,null];
+   if(!Array.isArray(row.target_ids)||row.target_ids.some(x=>typeof x!=='string'||!/^\d+$/.test(x))||new Set(row.target_ids).size!==row.target_ids.length)fail('candidate_unverified');
+   return[row.scope,[...row.target_ids].sort()];
+  }).sort((a,b)=>a[0].localeCompare(b[0]));
+ };
+ if(before.user_id!==after.user_id||after.expires_at<=before.expires_at||after.expires_at<=now+7*86400||before.data_access_expires_at!==after.data_access_expires_at||JSON.stringify([...before.scopes].sort())!==JSON.stringify([...after.scopes].sort())||JSON.stringify(granular(before.granular_scopes))!==JSON.stringify(granular(after.granular_scopes)))fail('candidate_unverified');
  return true;
 }
 export async function reconnectOnce(io){
@@ -94,7 +109,7 @@ export async function main(e=process.env){
   if(await readSetting('key')!==JSON.stringify(prepared.sealed)||await readSetting('status')!=='prepared')fail('provider_failed');
   return{ok:true,state:'meta_transfer_prepared',...prepared.publicTransfer,privateKeyEncrypted:true,messagesSent:0,pauseReleased:false,productionCredentialUpdated:false};
  }
- let original,metadata,pageToken;
+ let original,metadata,pageToken,replacementDiagnostics;
  const graph=async(path,token,params={},post=false)=>{
   const url=new URL('https://graph.facebook.com/v25.0/'+path);
   const form=new URLSearchParams(params);form.set('appsecret_proof',createHmac('sha256',e.IG_META_APP_SECRET).update(token).digest('hex'));
@@ -106,7 +121,7 @@ export async function main(e=process.env){
   inspect:async()=>{if(await readSetting('status')!=='prepared')fail('request_consumed');const sealed=JSON.parse(await readSetting('key')??'null'),payload=JSON.parse(await readSetting('payload')??'null');original=openTransfer(sealed,payload,e.IG_DATABASE_BACKUP_KEY);metadata=await debug(original);verifyDebug(metadata);return{verified:true,exchangeNeeded:metadata.expires_at-Math.floor(Date.now()/1000)<=7*86400};},
   claim:async()=>Boolean((await query("UPDATE integration_settings SET value='attempted' WHERE key=? AND value='prepared' RETURNING key",[keyName(request.id,'status')])).length),
   replaceCandidate:async candidate=>{if(!candidate.exchangeNeeded)return original;const exchanged=await graph('oauth/access_token',APP+'|'+e.IG_META_APP_SECRET,{grant_type:'fb_exchange_token',client_id:APP,client_secret:e.IG_META_APP_SECRET,fb_exchange_token:original},true);if(!tokenFormat(exchanged.access_token))fail('candidate_unverified');return exchanged.access_token;},
-  verifyCandidate:async token=>{const after=await debug(token);verifyDebug(after);if(metadata.expires_at-Math.floor(Date.now()/1000)<=7*86400&&!assessMetaTokenReplacement(metadata,after,Math.floor(Date.now()/1000)).replacementVerified)fail('candidate_unverified');if(metadata.user_id!==after.user_id)fail('candidate_unverified');const pages=await graph('me/accounts',token,{fields:'id,instagram_business_account{id,username},access_token',limit:'10'});if(pages.data?.length!==1||pages.data[0].id!==PAGE||pages.data[0].instagram_business_account?.id!==IG||pages.data[0].instagram_business_account?.username!=='soykufu'||!tokenFormat(pages.data[0].access_token))fail('candidate_unverified');pageToken=pages.data[0].access_token;return true;},
+  verifyCandidate:async token=>{const after=await debug(token);verifyDebug(after);replacementDiagnostics={sameSubject:metadata.user_id===after.user_id,lifetimeExtended:after.expires_at>metadata.expires_at,longerThan7Days:after.expires_at>Math.floor(Date.now()/1000)+7*86400,sameDataAccessExpiry:metadata.data_access_expires_at===after.data_access_expires_at,beforeGranularWithoutTargets:metadata.granular_scopes?.filter(r=>r.target_ids===undefined).length??null,afterGranularWithoutTargets:after.granular_scopes?.filter(r=>r.target_ids===undefined).length??null};if(metadata.expires_at-Math.floor(Date.now()/1000)<=7*86400)verifyReplacementMetadata(metadata,after);if(metadata.user_id!==after.user_id)fail('candidate_unverified');const pages=await graph('me/accounts',token,{fields:'id,instagram_business_account{id,username},access_token',limit:'10'});replacementDiagnostics.pageCount=pages.data?.length??null;replacementDiagnostics.pageMatches=pages.data?.[0]?.id===PAGE;replacementDiagnostics.instagramMatches=pages.data?.[0]?.instagram_business_account?.id===IG;if(pages.data?.length!==1||pages.data[0].id!==PAGE||pages.data[0].instagram_business_account?.id!==IG||pages.data[0].instagram_business_account?.username!=='soykufu'||!tokenFormat(pages.data[0].access_token))fail('candidate_unverified');pageToken=pages.data[0].access_token;return true;},
   update:async()=>{const response=await boundedJson(await fetch(ORIGIN+'/api/accounts/'+ACCOUNT,{method:'PATCH',headers:{Authorization:'Bearer '+e.IG_HARNESS_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({accessToken:pageToken,connectionType:'facebook_login'}),redirect:'error',signal:AbortSignal.timeout(25000)}));return response.success===true&&response.data?.id===ACCOUNT&&response.data?.igUserId===IG&&response.data?.pageId===PAGE;},
   verify:async before=>{if(JSON.stringify(before)!==JSON.stringify(await snapshot()))return{ok:false};const report=await app('/api/accounts/'+ACCOUNT+'/connection-check',{subscribe:false});const guard=await app('/api/delivery-guardrails?account_id='+ACCOUNT);if(report.profile?.state!=='ok'||guard?.paused!==true)return{ok:false};return{ok:true,paused:true,preparationLocked:true,profileVerified:true,messagingPermissionVerified:report.permissions?.messages?.state==='ok',webhookVerified:report.webhook?.state==='ok',commentsPermissionVerified:report.permissions?.comments?.state==='ok',records:426,followers:0};},
   complete:async()=>{await query("UPDATE integration_settings SET value='completed' WHERE key=? AND value='attempted'",[keyName(request.id,'status')]);},
@@ -115,6 +130,7 @@ export async function main(e=process.env){
   const now=Math.floor(Date.now()/1000);
   outcome.tokenDiagnostics={valid:metadata.is_valid===true,appMatches:metadata.app_id===APP,type:metadata.type==='USER'?'USER':metadata.type==='PAGE'?'PAGE':'other',expiryKnown:Number.isSafeInteger(metadata.expires_at),expiryZero:metadata.expires_at===0,expiresWithin15Minutes:metadata.expires_at>0&&metadata.expires_at<=now+900,expiresBeyond61Days:metadata.expires_at>now+61*86400,dataAccessBeyond7Days:metadata.data_access_expires_at>now+7*86400,missingScopes:SCOPES.filter(s=>!metadata.scopes?.includes(s)),extraScopes:(metadata.scopes??[]).filter(s=>!SCOPES.includes(s)).map(s=>s==='public_profile'?s:'other')};
  }
+ if(!outcome.ok&&replacementDiagnostics)outcome.replacementDiagnostics=replacementDiagnostics;
  return outcome;
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){let result;try{result=await main();}catch{result={ok:false,state:'meta_reconnect_held',reason:'precondition_failed',credentialWriteAttempted:false,messagesSent:0,pauseReleased:false};}console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1;}

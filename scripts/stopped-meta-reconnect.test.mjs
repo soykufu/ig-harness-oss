@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {publicEncrypt,createPublicKey,constants,randomUUID} from 'node:crypto';
-import {prepareTransfer,openTransfer,verifyDebug,reconnectOnce} from './stopped-meta-reconnect.mjs';
+import {prepareTransfer,openTransfer,verifyDebug,verifyReplacementMetadata,reconnectOnce} from './stopped-meta-reconnect.mjs';
 import {encryptTransferToken} from './rsa-transfer-public.mjs';
 const secret='ab'.repeat(32),now=1795960800000;
 test('only encrypted private key persists; native RSA encryption round trip',()=>{
@@ -23,6 +23,12 @@ test('wrong app, missing or expanded permission and expired token never authoriz
  assert(verifyDebug(metadata,2000000000));
  assert(verifyDebug({...metadata,scopes:[...scopes,'public_profile']},2000000000));
  for(const patch of [{app_id:'other'},{scopes:scopes.slice(1)},{scopes:[...scopes,'email']},{expires_at:2000000010},{type:'PAGE'}])assert.throws(()=>verifyDebug({...metadata,...patch},2000000000));
+});
+test('replacement preserves absent non-asset targets and rejects changed assets',()=>{
+ const before={...metadata,granular_scopes:[{scope:'business_management'},{scope:'pages_show_list',target_ids:['123']}]};
+ const after={...before,expires_at:2000000000+50*86400};assert(verifyReplacementMetadata(before,after,2000000000));
+ assert.throws(()=>verifyReplacementMetadata(before,{...after,granular_scopes:[{scope:'business_management'},{scope:'pages_show_list',target_ids:['456']}]},2000000000));
+ assert.throws(()=>verifyReplacementMetadata(before,{...after,data_access_expires_at:after.data_access_expires_at+1},2000000000));
 });
 function fixture(overrides={}){const calls=[];const io={snapshot:async()=>({paused:true}),inspect:async()=>({verified:true,exchangeNeeded:true}),claim:async()=>true,replaceCandidate:async()=>({private:true}),verifyCandidate:async()=>true,update:async()=>{calls.push('update');return true;},verify:async()=>({ok:true,paused:true}),complete:async()=>{calls.push('complete');},...overrides};return{io,calls};}
 test('successful update is once-only and retains pause',async()=>{const f=fixture(),r=await reconnectOnce(f.io);assert(r.ok&&r.credentialWriteAccepted&&r.paused);assert.deepEqual(f.calls,['update','complete']);assert.equal(r.messagesSent,0);assert.equal(r.pauseReleased,false);});
