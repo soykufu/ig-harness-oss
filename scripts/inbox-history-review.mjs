@@ -17,17 +17,29 @@ export function readHistoryOnly(envelope,secret){
  return{observedAt:raw.summary.observedAt,deltas:raw.deltas.map(c=>{
   if(typeof c.conversationId!=='string'||!Array.isArray(c.messages)||c.messages.some(m=>typeof m.id!=='string'||typeof m.text!=='string'||!Number.isFinite(Date.parse(m.at))||!['inbound','outbound'].includes(m.direction)))fail();
   if(c.sourceRow!==null&&(!Number.isSafeInteger(c.sourceRow)||typeof c.crmId!=='string'))fail();
-  return{sourceRow:c.sourceRow,crmId:c.crmId,messages:c.messages.map(m=>({id:m.id,at:m.at,direction:m.direction,text:m.text}))};
+  return{sourceRow:c.sourceRow,crmId:c.crmId,messages:c.messages.map(m=>({id:m.id,from:m.from,at:m.at,direction:m.direction,text:m.text}))};
  })};
 }
 export function summarizeHistory(history,rows){
- const all=new Set(),result={snapshotObservedAt:history.observedAt,conversations:0,inbound:0,historicalOutbound:0,matchedLegacyConversations:0,unmatchedConversations:0,messageIdsPresentInStaging:0,matchedMessagesRequiringReview:0,unmatchedMessagesHeld:0,maySend:false,historyReviewGrants:0};
+ const all=new Set(),result={snapshotObservedAt:history.observedAt,conversations:0,inbound:0,historicalOutbound:0,matchedLegacyConversations:0,matchedByExactSenderIdentity:0,unmatchedConversations:0,messageIdsPresentInStaging:0,messagesAlreadyPresentByExactContent:0,matchedMessagesRequiringReview:0,unmatchedMessagesHeld:0,maySend:false,historyReviewGrants:0};
+ const official=['1632563283635095','17841402028638204'];
+ const prepared=rows.map(r=>({...r,data:JSON.parse(r.payload_json)}));
  const values=(x,id)=>x===id||Boolean(x&&typeof x==='object'&&Object.values(x).some(v=>values(v,id)));
  for(const c of history.deltas){
-  result.conversations++;const row=c.crmId?rows.find(r=>r.crm_id===c.crmId&&r.source_row===c.sourceRow):null;
-  if(c.crmId&&!row)fail();row?result.matchedLegacyConversations++:result.unmatchedConversations++;
+  result.conversations++;let row=c.crmId?prepared.find(r=>r.crm_id===c.crmId&&r.source_row===c.sourceRow):null;
+  if(c.crmId&&!row)fail();
+  const peers=[...new Set(c.messages.filter(m=>m.direction==='inbound').map(m=>m.from).filter(x=>typeof x==='string'&&!official.includes(x)))];
+  if(!row&&peers.length===1){const matches=prepared.filter(r=>r.data.identity?.igsid===peers[0]);if(matches.length>1)fail();if(matches.length===1){row=matches[0];result.matchedByExactSenderIdentity++;}}
+  if(row&&peers.some(id=>id!==row.data.identity?.igsid))fail();
+  row?result.matchedLegacyConversations++:result.unmatchedConversations++;
   for(const m of c.messages){if(all.has(m.id))fail();all.add(m.id);m.direction==='inbound'?result.inbound++:result.historicalOutbound++;
-   if(!row)result.unmatchedMessagesHeld++;else if(values(JSON.parse(row.payload_json),m.id))result.messageIdsPresentInStaging++;else result.matchedMessagesRequiringReview++;
+   if(!row)result.unmatchedMessagesHeld++;
+   else if(values(row.data,m.id))result.messageIdsPresentInStaging++;
+   else {
+    const old=row.data.liveDelta;
+    const matches=Array.isArray(old)?old.filter(v=>typeof m.from==='string'&&v.from===m.from&&typeof v.text==='string'&&v.text===m.text&&Number.isFinite(Date.parse(v.at))&&Date.parse(v.at)===Date.parse(m.at)&&((official.includes(v.from)&&m.direction==='outbound')||(v.from===row.data.identity?.igsid&&m.direction==='inbound'))):[];
+    if(matches.length===1)result.messagesAlreadyPresentByExactContent++;else result.matchedMessagesRequiringReview++;
+   }
   }
  }
  return result;
