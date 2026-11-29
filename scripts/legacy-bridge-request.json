@@ -1,4 +1,4 @@
 {
-  "phase": "candidate",
-  "candidate_sha256": ""
+  "phase": "apply",
+  "candidate_sha256": "1ed81f926a8a3a0d79bc55f013c4f0298c048d40dfb944d6f914fa7591be01c9"
 }
