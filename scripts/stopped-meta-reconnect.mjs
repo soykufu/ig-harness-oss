@@ -106,12 +106,12 @@ export async function reconnectOnce(io){
 async function boundedJson(response){
  if(!response.body)fail('provider_failed');const reader=response.body.getReader(),parts=[];let size=0;
  try{for(;;){const {value,done}=await reader.read();if(done)break;size+=value.byteLength;if(size>262144)fail('provider_failed');parts.push(value);}}finally{await reader.cancel();}
- const data=JSON.parse(Buffer.concat(parts).toString('utf8'));if(!response.ok||data.error)fail('provider_failed');return data;
+ const data=JSON.parse(Buffer.concat(parts).toString('utf8'));if(!response.ok||data.error){const error=Error('provider_failed');error.providerHttpStatus=response.status;error.providerCode=Number.isSafeInteger(data.error?.code)?data.error.code:null;error.providerSubcode=Number.isSafeInteger(data.error?.error_subcode)?data.error.error_subcode:null;throw error;}return data;
 }
 export async function main(e=process.env){
  if(e.GITHUB_ACTIONS!=='true'||e.GITHUB_REPOSITORY!=='soykufu/ig-harness-oss'||e.GITHUB_REF!=='refs/heads/main'||!['push','workflow_dispatch'].includes(e.GITHUB_EVENT_NAME)||!e.CLOUDFLARE_API_TOKEN||!e.IG_HARNESS_API_KEY||!e.IG_META_APP_SECRET)fail('official_runner_required');
  const request=JSON.parse(await readFile(new URL('./meta-reconnect-request.json',import.meta.url),'utf8'));
- if(!uuid(request.id)||!['prepare','apply','resume','audit','restore_webhook'].includes(request.phase))fail('request_invalid');
+ if(!uuid(request.id)||!['prepare','apply','resume','audit','restore_webhook','subscription_audit'].includes(request.phase))fail('request_invalid');
  const cf=async(path,init={})=>{const body=await boundedJson(await fetch('https://api.cloudflare.com/client/v4'+path,{...init,headers:{Authorization:'Bearer '+e.CLOUDFLARE_API_TOKEN,...init.headers},redirect:'error',signal:AbortSignal.timeout(20000)}));if(body.success!==true)fail('provider_failed');return body.result;};
  const query=async(sql,params=[])=>{const r=await cf(`/accounts/${A}/d1/database/${D}/query`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sql,params})});if(r[0]?.success===false)fail('provider_failed');return r[0]?.results??[];};
  const readSetting=async kind=>(await query('SELECT value FROM integration_settings WHERE key=?',[keyName(request.id,kind)]))[0]?.value;
@@ -152,7 +152,7 @@ export async function main(e=process.env){
   return boundedJson(await fetch(url,{method:post?'POST':'GET',headers:{Authorization:'Bearer '+token,...(post?{'Content-Type':'application/x-www-form-urlencoded'}:{})},...(post?{body:form.toString()}:{}),redirect:'error',signal:AbortSignal.timeout(20000)}));
  };
  const debug=async token=>(await graph('debug_token',APP+'|'+e.IG_META_APP_SECRET,{input_token:token})).data;
- if(['audit','restore_webhook'].includes(request.phase)){
+ if(['audit','restore_webhook','subscription_audit'].includes(request.phase)){
   if(await readSetting('status')!=='completed')fail('request_consumed');
   const saved=openCandidate(JSON.parse(await readSetting('candidate')??'null'),e.IG_DATABASE_BACKUP_KEY,request.id);
   const current=await debug(saved.token);verifyDebug(current,Math.floor(Date.now()/1000),true);
@@ -160,15 +160,21 @@ export async function main(e=process.env){
   const pageToken=selectVerifiedPage(await graph('me/accounts',saved.token,{fields:'id,instagram_business_account{id,username},access_token',limit:'10'}));
   const required=['messages','messaging_postbacks','messaging_referrals'];
   const subscription=async()=>{
-   const body=await graph(PAGE+'/subscribed_apps',pageToken,{fields:'id,subscribed_fields'});
+   const body=await graph(PAGE+'/subscribed_apps',pageToken);
    if(!Array.isArray(body.data))fail('provider_failed');
    const rows=body.data.filter(row=>row.id===APP);if(rows.length>1)fail('provider_failed');
+   if(rows.length&&!Array.isArray(rows[0].subscribed_fields))return{appSubscribed:true,fields:[],missing:required,fieldsVerified:false};
    const fields=rows[0]?.subscribed_fields??[];
    if(!Array.isArray(fields)||fields.some(f=>typeof f!=='string'||!/^[a-z_]{1,64}$/.test(f)))fail('provider_failed');
-   return{appSubscribed:rows.length===1,fields:[...fields].sort(),missing:required.filter(f=>!fields.includes(f))};
+   return{appSubscribed:rows.length===1,fields:[...fields].sort(),missing:required.filter(f=>!fields.includes(f)),fieldsVerified:true};
   };
   const subscribed=await subscription();
+  if(request.phase==='subscription_audit'){
+   const cached=await app('/api/accounts/'+ACCOUNT+'/connection');const status=await readSetting('subscription');
+   return{ok:true,state:'meta_subscription_audited_stopped',appSubscribed:subscribed.appSubscribed,fieldsVerified:subscribed.fieldsVerified,subscribedFields:subscribed.fields,missingFields:subscribed.missing,previousAttemptState:['writing','completed'].includes(status)?status:'none',cachedWebhookState:['ok','missing','error','skipped'].includes(cached?.webhook?.state)?cached.webhook.state:'unknown',cachedWebhookCode:Number(cached?.webhook?.message?.match(/code (\d+)/)?.[1])||null,messagesSent:0,pauseReleased:false};
+  }
   if(request.phase==='restore_webhook'){
+   if(!subscribed.fieldsVerified)fail('subscription_fields_unverified');
    let attempted=false;
    if(!subscribed.appSubscribed||subscribed.missing.length){
     if(!(await query("INSERT INTO integration_settings(key,value) VALUES(?,'writing') ON CONFLICT(key) DO NOTHING RETURNING key",[keyName(request.id,'subscription')])).length)fail('request_consumed');
@@ -176,7 +182,7 @@ export async function main(e=process.env){
     if(result.success!==true)fail('provider_failed');
    }
    const after=await subscription();if(!after.appSubscribed||after.missing.length)fail('postcheck_failed');
-   if(attempted)await query("UPDATE integration_settings SET value='completed' WHERE key=? AND value='writing'",[keyName(request.id,'subscription')]);
+   if(attempted||await readSetting('subscription')==='writing')await query("UPDATE integration_settings SET value='completed' WHERE key=? AND value='writing'",[keyName(request.id,'subscription')]);
    const report=await app('/api/accounts/'+ACCOUNT+'/connection-check',{subscribe:false});
    const final=await snapshot();const {credentialSha:a,...x}=initialSnapshot,{credentialSha:b,...y}=final;
    if(a!==b||JSON.stringify(x)!==JSON.stringify(y))fail('baseline_changed');
@@ -233,5 +239,5 @@ export async function main(e=process.env){
  if(!outcome.ok&&afterMetadata){const now=Math.floor(Date.now()/1000);outcome.afterTokenDiagnostics={valid:afterMetadata.is_valid===true,appMatches:afterMetadata.app_id===APP,type:afterMetadata.type==='USER'?'USER':afterMetadata.type==='PAGE'?'PAGE':'other',expiryZero:afterMetadata.expires_at===0,expiresWithin15Minutes:afterMetadata.expires_at>0&&afterMetadata.expires_at<=now+900,expiresBeyond61Days:afterMetadata.expires_at>now+61*86400,dataAccessBeyond7Days:afterMetadata.data_access_expires_at>now+7*86400,missingScopes:SCOPES.filter(s=>!afterMetadata.scopes?.includes(s)),extraScopes:(afterMetadata.scopes??[]).filter(s=>!SCOPES.includes(s)).map(s=>s==='public_profile'?s:'other')};}
  return outcome;
 }
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){let result;try{result=await main();}catch{result={ok:false,state:'meta_reconnect_held',reason:'precondition_failed',credentialWriteAttempted:false,messagesSent:0,pauseReleased:false};}console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1;}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){let result;try{result=await main();}catch(error){result={ok:false,state:'meta_reconnect_held',reason:['subscription_fields_unverified','request_consumed','postcheck_failed','baseline_changed','provider_failed'].includes(error?.message)?error.message:'precondition_failed',credentialWriteAttempted:false,messagesSent:0,pauseReleased:false,...(Number.isSafeInteger(error?.providerHttpStatus)?{providerHttpStatus:error.providerHttpStatus,providerCode:error.providerCode,providerSubcode:error.providerSubcode}:{})};}console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1;}
 
