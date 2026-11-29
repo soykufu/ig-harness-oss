@@ -1,5 +1,8 @@
 name: SOY-KUFU legacy history bridge while stopped
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/soykufu-legacy-bridge.yml', 'scripts/legacy-bridge-request.json']
   workflow_dispatch:
     inputs:
       phase:
@@ -45,7 +48,7 @@ jobs:
           LEGACY_BRIDGE_EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
         run: node scripts/legacy-bridge-deploy.mjs
       - uses: actions/upload-artifact@v4
-        if: always() && inputs.phase == 'apply'
+        if: always()
         with:
           name: legacy-bridge-previous-worker-code
           path: ${{ runner.temp }}/legacy-bridge-backup/

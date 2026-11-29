@@ -23,27 +23,30 @@ const fail=reason=>{throw Error(reason);};
  * queue processing, account adoption or outbound operation is available here.
  */
 export async function deployLegacyBridgeOnce({phase,expectedHash,snapshot,build,backup,replace,verify}){
- const result={ok:false,state:'legacy_bridge_held',replacementAttempted:false,replacementAccepted:false,messagesSent:0,dbChanges:0,configChanges:0};
+ const result={ok:false,state:'legacy_bridge_held',phase:'snapshot',replacementAttempted:false,replacementAccepted:false,messagesSent:0,dbChanges:0,configChanges:0};
  try{
   if(!['candidate','apply'].includes(phase))fail('invalid_phase');
-  const before=await snapshot(true),candidate=await build(before);
+  const before=await snapshot(true);result.phase='build';const candidate=await build(before);
   if(!/^[a-f0-9]{64}$/.test(candidate.sha256))fail('invalid_candidate');
   if(phase==='candidate')return{...result,ok:true,state:'legacy_bridge_candidate',candidateSha256:candidate.sha256,fullPayloadVerified:true};
   if(candidate.sha256!==expectedHash)fail('candidate_changed');
-  await backup(before);
+  result.phase='backup';await backup(before);
   if(JSON.stringify(before)!==JSON.stringify(await snapshot(true)))fail('baseline_changed');
-  result.replacementAttempted=true;
+  result.phase='replace';result.replacementAttempted=true;
   if(await replace(candidate)!==true)fail('replacement_unknown');
   result.replacementAccepted=true;
-  const evidence=await verify(before,candidate);
+  result.phase='postcheck';const evidence=await verify(before,candidate);
   if(evidence?.ok!==true)fail('verification_failed');
   return{...result,ok:true,state:'legacy_bridge_deployed_stopped',candidateSha256:candidate.sha256,...evidence};
- }catch(e){return{...result,reason:['invalid_phase','invalid_candidate','candidate_changed','baseline_changed','replacement_unknown','verification_failed'].includes(e?.message)?e.message:'precondition_failed'};}
+ }catch(e){return{...result,reason:['invalid_phase','invalid_candidate','candidate_changed','baseline_changed','replacement_unknown','verification_failed','payload_changed','baseline','bundle_failed','bundle_format','build_failed','provider_failed','worker_failed','backup_failed'].includes(e?.message)?e.message:'precondition_failed'};}
 }
 
 async function main(){
  const e=process.env;
- if(e.GITHUB_REPOSITORY!=='soykufu/ig-harness-oss'||e.GITHUB_REF!=='refs/heads/main'||e.GITHUB_EVENT_NAME!=='workflow_dispatch'||!e.CLOUDFLARE_API_TOKEN||!e.IG_HARNESS_API_KEY)fail('official_runner_required');
+ if(e.GITHUB_REPOSITORY!=='soykufu/ig-harness-oss'||e.GITHUB_REF!=='refs/heads/main'||!['workflow_dispatch','push'].includes(e.GITHUB_EVENT_NAME)||!e.CLOUDFLARE_API_TOKEN||!e.IG_HARNESS_API_KEY)fail('official_runner_required');
+ const recordedRequest=JSON.parse(await readFile(new URL('./legacy-bridge-request.json',import.meta.url),'utf8'));
+ const phase=e.GITHUB_EVENT_NAME==='workflow_dispatch'?e.LEGACY_BRIDGE_PHASE:recordedRequest.phase;
+ const expectedHash=e.GITHUB_EVENT_NAME==='workflow_dispatch'?e.LEGACY_BRIDGE_EXPECTED_SHA256:recordedRequest.candidate_sha256;
  const request=(path,init={})=>fetch('https://api.cloudflare.com/client/v4'+path,{...init,redirect:'error',headers:{Authorization:'Bearer '+e.CLOUDFLARE_API_TOKEN,...init.headers},signal:AbortSignal.timeout(30000)});
  const parse=async response=>{const b=await response.json();if(!response.ok||b.success!==true)fail('provider_failed');return b.result;};
  const read=async path=>{if(!isStoppedRuntimeReadPath(path)&&path!==W+'/settings')fail('read_path');return parse(await request(path));};
@@ -86,7 +89,7 @@ async function main(){
   return{sha256:hash(code),code};
  };
  const worker=async path=>{const response=await fetch(ORIGIN+path,{redirect:'error',headers:{Authorization:'Bearer '+e.IG_HARNESS_API_KEY},signal:AbortSignal.timeout(20000)});if(!response.ok)fail('worker_failed');return response.json();};
- return deployLegacyBridgeOnce({phase:e.LEGACY_BRIDGE_PHASE,expectedHash:e.LEGACY_BRIDGE_EXPECTED_SHA256,snapshot,build,
+ return deployLegacyBridgeOnce({phase,expectedHash,snapshot,build,
   backup:async before=>{
    const dir=join(e.RUNNER_TEMP,'legacy-bridge-backup');await mkdir(dir,{recursive:true});
    await writeFile(join(dir,'worker.multipart'),original.bytes,{flag:'wx',mode:0o600});

@@ -30,6 +30,14 @@ decision. An unknown replacement outcome or failed postcheck never causes an
 automatic retry or restoration. The old baseline fingerprint is pinned, so a
 second dispatch after acceptance is held for reconciliation.
 
+The same workflow can start from a main-branch change to
+`scripts/legacy-bridge-request.json`. Its initial request is candidate-only.
+An apply request must record the exact hash returned by that candidate run;
+changing the request does not change the Worker bundle. This supports the
+existing GitHub connector without extracting credentials or requiring a new
+workflow-dispatch permission. Only this request and the workflow path trigger
+the push entry; a normal source push does not deploy.
+
 This connects **suppression and review**, not sending authorization. Releasing
 the pause, transferring the owner epoch, completing per-person history review,
 admitting future inbound windows and actual sending are separate work.
