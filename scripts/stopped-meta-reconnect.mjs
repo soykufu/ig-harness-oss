@@ -111,7 +111,7 @@ async function boundedJson(response){
 export async function main(e=process.env){
  if(e.GITHUB_ACTIONS!=='true'||e.GITHUB_REPOSITORY!=='soykufu/ig-harness-oss'||e.GITHUB_REF!=='refs/heads/main'||!['push','workflow_dispatch'].includes(e.GITHUB_EVENT_NAME)||!e.CLOUDFLARE_API_TOKEN||!e.IG_HARNESS_API_KEY||!e.IG_META_APP_SECRET)fail('official_runner_required');
  const request=JSON.parse(await readFile(new URL('./meta-reconnect-request.json',import.meta.url),'utf8'));
- if(!uuid(request.id)||!['prepare','apply','resume'].includes(request.phase))fail('request_invalid');
+ if(!uuid(request.id)||!['prepare','apply','resume','audit','restore_webhook'].includes(request.phase))fail('request_invalid');
  const cf=async(path,init={})=>{const body=await boundedJson(await fetch('https://api.cloudflare.com/client/v4'+path,{...init,headers:{Authorization:'Bearer '+e.CLOUDFLARE_API_TOKEN,...init.headers},redirect:'error',signal:AbortSignal.timeout(20000)}));if(body.success!==true)fail('provider_failed');return body.result;};
  const query=async(sql,params=[])=>{const r=await cf(`/accounts/${A}/d1/database/${D}/query`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sql,params})});if(r[0]?.success===false)fail('provider_failed');return r[0]?.results??[];};
  const readSetting=async kind=>(await query('SELECT value FROM integration_settings WHERE key=?',[keyName(request.id,kind)]))[0]?.value;
@@ -152,6 +152,70 @@ export async function main(e=process.env){
   return boundedJson(await fetch(url,{method:post?'POST':'GET',headers:{Authorization:'Bearer '+token,...(post?{'Content-Type':'application/x-www-form-urlencoded'}:{})},...(post?{body:form.toString()}:{}),redirect:'error',signal:AbortSignal.timeout(20000)}));
  };
  const debug=async token=>(await graph('debug_token',APP+'|'+e.IG_META_APP_SECRET,{input_token:token})).data;
+ if(['audit','restore_webhook'].includes(request.phase)){
+  if(await readSetting('status')!=='completed')fail('request_consumed');
+  const saved=openCandidate(JSON.parse(await readSetting('candidate')??'null'),e.IG_DATABASE_BACKUP_KEY,request.id);
+  const current=await debug(saved.token);verifyDebug(current,Math.floor(Date.now()/1000),true);
+  if(current.user_id!==saved.metadata.user_id)fail('candidate_unverified');
+  const pageToken=selectVerifiedPage(await graph('me/accounts',saved.token,{fields:'id,instagram_business_account{id,username},access_token',limit:'10'}));
+  const required=['messages','messaging_postbacks','messaging_referrals'];
+  const subscription=async()=>{
+   const body=await graph(PAGE+'/subscribed_apps',pageToken,{fields:'id,subscribed_fields'});
+   if(!Array.isArray(body.data))fail('provider_failed');
+   const rows=body.data.filter(row=>row.id===APP);if(rows.length>1)fail('provider_failed');
+   const fields=rows[0]?.subscribed_fields??[];
+   if(!Array.isArray(fields)||fields.some(f=>typeof f!=='string'||!/^[a-z_]{1,64}$/.test(f)))fail('provider_failed');
+   return{appSubscribed:rows.length===1,fields:[...fields].sort(),missing:required.filter(f=>!fields.includes(f))};
+  };
+  const subscribed=await subscription();
+  if(request.phase==='restore_webhook'){
+   let attempted=false;
+   if(!subscribed.appSubscribed||subscribed.missing.length){
+    if(!(await query("INSERT INTO integration_settings(key,value) VALUES(?,'writing') ON CONFLICT(key) DO NOTHING RETURNING key",[keyName(request.id,'subscription')])).length)fail('request_consumed');
+    attempted=true;const result=await graph(PAGE+'/subscribed_apps',pageToken,{subscribed_fields:[...new Set([...subscribed.fields,...required])].join(',')},true);
+    if(result.success!==true)fail('provider_failed');
+   }
+   const after=await subscription();if(!after.appSubscribed||after.missing.length)fail('postcheck_failed');
+   if(attempted)await query("UPDATE integration_settings SET value='completed' WHERE key=? AND value='writing'",[keyName(request.id,'subscription')]);
+   const report=await app('/api/accounts/'+ACCOUNT+'/connection-check',{subscribe:false});
+   const final=await snapshot();const {credentialSha:a,...x}=initialSnapshot,{credentialSha:b,...y}=final;
+   if(a!==b||JSON.stringify(x)!==JSON.stringify(y))fail('baseline_changed');
+   return{ok:true,state:'meta_webhook_restored_stopped',subscriptionAttempted:attempted,webhookVerified:report.webhook?.state==='ok',profileVerified:report.profile?.state==='ok',messagingPermissionVerified:report.permissions?.messages?.state==='ok',subscribedFields:after.fields,messagesSent:0,pauseReleased:false};
+  }
+  const cutoff=Date.parse('2026-11-27T04:18:55.719Z');
+  const identities=await query("SELECT crm_id,source_row,json_extract(payload_json,'$.identity.igsid') AS igsid FROM recruitment_legacy_staging WHERE account_id=?",[ACCOUNT]);
+  const ids=new Map(identities.filter(r=>typeof r.igsid==='string').map(r=>[r.igsid,r]));
+  const seen=new Set(),conversations=[];let after;
+  for(let page=0;page<20;page++){
+   const body=await graph(PAGE+'/conversations',pageToken,{platform:'instagram',fields:'id,participants{id},updated_time',limit:'100',...(after?{after}:{})});
+   if(!Array.isArray(body.data))fail('provider_failed');
+   for(const row of body.data){if(typeof row.id!=='string'||seen.has(row.id)||!Number.isFinite(Date.parse(row.updated_time)))fail('provider_failed');seen.add(row.id);conversations.push(row);}
+   if(!body.paging?.next){after=null;break;}after=body.paging?.cursors?.after;if(typeof after!=='string'||after.length>4096)fail('provider_failed');
+  }
+  if(after)fail('inbox_pagination_incomplete');
+  const changed=conversations.filter(c=>Date.parse(c.updated_time)>cutoff),deltas=[],matched=new Set();
+  let inbound=0,outbound=0,unknownDirection=0,latestAt=null;
+  for(const conversation of changed){
+   const peers=(conversation.participants?.data??[]).map(p=>p.id).filter(id=>ids.has(id));
+   if(peers.length>1)fail('candidate_unverified');const source=peers.length===1?ids.get(peers[0]):null;if(source)matched.add(source.crm_id);
+   const messages=[];let cursor;
+   for(let page=0;page<20;page++){
+    const body=await graph(encodeURIComponent(conversation.id)+'/messages',pageToken,{fields:'id,from{id},created_time,message',limit:'50',...(cursor?{after:cursor}:{})});
+    if(!Array.isArray(body.data))fail('provider_failed');messages.push(...body.data);
+    if(!body.paging?.next){cursor=null;break;}cursor=body.paging?.cursors?.after;if(typeof cursor!=='string'||cursor.length>4096)fail('provider_failed');
+   }
+   if(cursor)fail('inbox_pagination_incomplete');
+   const observed=[];for(const message of messages){const at=Date.parse(message.created_time);if(!Number.isFinite(at))fail('provider_failed');if(at<=cutoff)continue;const official=[PAGE,IG].includes(message.from?.id),peer=typeof message.from?.id==='string'&&(conversation.participants?.data??[]).some(p=>p.id===message.from.id);const direction=official?'outbound':peer?'inbound':'unknown';if(official)outbound++;else if(peer)inbound++;else unknownDirection++;if(!latestAt||at>Date.parse(latestAt))latestAt=new Date(at).toISOString();observed.push({id:message.id,from:message.from?.id,at:new Date(at).toISOString(),direction,text:message.message??''});}
+   deltas.push({conversationId:conversation.id,sourceRow:source?.source_row??null,crmId:source?.crm_id??null,updatedAt:conversation.updated_time,messages:observed});
+  }
+  const summary={observedAt:new Date().toISOString(),providerConversations:conversations.length,changedSinceArchive:changed.length,matchedLegacyRecords:matched.size,inboundSinceArchive:inbound,outboundSinceArchive:outbound,unknownDirectionMessages:unknownDirection,latestMessageAt:latestAt,sourceRows:deltas.filter(d=>d.sourceRow!==null).map(d=>d.sourceRow).sort((a,b)=>a-b),paginationComplete:true,atomicSnapshot:false,appSubscribed:subscribed.appSubscribed,missingWebhookFields:subscribed.missing};
+  if(JSON.stringify(deltas).length>262144)fail('snapshot_too_large');
+  const sealed=sealCandidate({token:saved.token,kind:'inbox_snapshot',summary,deltas},e.IG_DATABASE_BACKUP_KEY,request.id);
+  if(await readSetting('inbox_snapshot')!==undefined)fail('snapshot_already_saved');
+  await query('INSERT INTO integration_settings(key,value) VALUES(?,?)',[keyName(request.id,'inbox_snapshot'),JSON.stringify(sealed)]);
+  if(JSON.stringify(initialSnapshot)!==JSON.stringify(await snapshot()))fail('baseline_changed');
+  return{ok:true,state:'meta_inbox_audited_stopped',...summary,privateSnapshotEncrypted:true,messagesSent:0,pauseReleased:false,productionCredentialUpdated:false};
+ }
  const outcome=await reconnectOnce({snapshot,
   inspect:async()=>{if(request.phase==='resume'){if(await readSetting('status')!=='candidate')fail('request_consumed');cached=openCandidate(JSON.parse(await readSetting('candidate')??'null'),e.IG_DATABASE_BACKUP_KEY,request.id);if(JSON.stringify(cached.baseline)!==JSON.stringify(initialSnapshot))fail('baseline_changed');metadata=cached.metadata;return{verified:true,exchangeNeeded:false};}if(await readSetting('status')!=='prepared')fail('request_consumed');const sealed=JSON.parse(await readSetting('key')??'null'),payload=JSON.parse(await readSetting('payload')??'null');original=openTransfer(sealed,payload,e.IG_DATABASE_BACKUP_KEY);metadata=await debug(original);verifyDebug(metadata);return{verified:true,exchangeNeeded:metadata.expires_at-Math.floor(Date.now()/1000)<=7*86400};},
   claim:async()=>request.phase==='resume'?await readSetting('status')==='candidate':Boolean((await query("UPDATE integration_settings SET value='attempted' WHERE key=? AND value='prepared' RETURNING key",[keyName(request.id,'status')])).length),
