@@ -4,6 +4,12 @@ import {pathToFileURL} from 'node:url';
 import {readStoppedRuntimeSnapshot,isStoppedRuntimeReadPath} from './stopped-runtime-snapshot.mjs';
 const ACCOUNT='25778413-9bf0-4009-ab16-1922a77f8870',A='e76a3f504309ca9289d8dfa3ee504502',D='e55c3b84-ea9a-48fd-a7a3-08253089d295',ORIGIN='https://soykufu-ig-harness-20261119.soykufu.workers.dev';
 const sha=v=>createHash('sha256').update(v).digest('hex');
+export async function readHourPageOnce(path,{read,healthy,allow,onReread}){
+ try{return await read(path);}catch(error){
+  if(error?.auditReason!=='transport'||allow!==true||!await healthy())throw error;
+  onReread();return read(path);
+ }
+}
 export function assessLiveDraft(target,messages,source,now){
  const reasons=[],ids=new Set();for(const m of messages){if(ids.has(m.id)||!Number.isFinite(Date.parse(m.at))||Date.parse(m.at)>now+5000)throw Error('message_evidence_invalid');ids.add(m.id);}
  const actualInbound=messages.filter(m=>m.direction==='inbound'&&m.textAvailable&&!/^(Reacted |Liked a message|You liked )/.test(m.text));
@@ -60,8 +66,8 @@ async function main(e=process.env){
    observations.push({...assessLiveDraft(target,messages,JSON.parse(source.payload_json),Date.now()),firstObservedAt:firstAt,lastObservedAt:lastAt,messages});
   }catch{held.push({sourceRow:target.sourceRow,reason:'live_read_or_identity_held'});halted=!(await readHealth()).available;}
  }
- const hourAsOf=Date.now(),hour={asOf:new Date(hourAsOf).toISOString(),complete:false,coverageComplete:true,conversations:0,pagesRead:0,outboundCount:0};
- if(!halted){try{let after=null;const seen=new Set();for(let page=0;page<20;page++){const b=await app('/api/recruitment/pre-send-hour-audit?asOf='+hourAsOf+(after?'&after='+encodeURIComponent(after):''));for(const id of b.conversationIds){if(seen.has(id))throw Error('duplicate_conversation');seen.add(id);}hour.conversations=seen.size;hour.pagesRead++;hour.coverageComplete&&=b.coverageComplete;hour.outboundCount+=b.outboundTimes.length;after=b.nextCursor;if(b.complete){after=null;hour.complete=true;break;}if(!after)throw Error('hour_cursor_unverified');}hour.conversations=seen.size;if(after)hour.complete=false;}catch(error){hour.complete=false;hour.reason='global_recent_outbound_read_held';hour.diagnostic=['provider_error','transport','evidence_unverified','read_held'].includes(error?.auditReason)?error.auditReason:'local_or_transport';hour.httpStatus=Number.isSafeInteger(error?.httpStatus)?error.httpStatus:null;hour.providerCode=Number.isSafeInteger(error?.providerCode)?error.providerCode:null;}}
+ const hourAsOf=Date.now(),hour={asOf:new Date(hourAsOf).toISOString(),complete:false,coverageComplete:true,conversations:0,pagesRead:0,transportOnlyRereads:0,outboundCount:0};
+ if(!halted){try{const readHour=path=>readHourPageOnce(path,{read:app,healthy:async()=>(await readHealth()).available,allow:request.transportReobserve===1,onReread:()=>hour.transportOnlyRereads++});let after=null;const seen=new Set();for(let page=0;page<20;page++){const b=await readHour('/api/recruitment/pre-send-hour-audit?asOf='+hourAsOf+(after?'&after='+encodeURIComponent(after):''));for(const id of b.conversationIds){if(seen.has(id))throw Error('duplicate_conversation');seen.add(id);}hour.conversations=seen.size;hour.pagesRead++;hour.coverageComplete&&=b.coverageComplete;hour.outboundCount+=b.outboundTimes.length;after=b.nextCursor;if(b.complete){after=null;hour.complete=true;break;}if(!after)throw Error('hour_cursor_unverified');}hour.conversations=seen.size;if(after)hour.complete=false;}catch(error){hour.complete=false;hour.reason='global_recent_outbound_read_held';hour.diagnostic=['provider_error','transport','evidence_unverified','read_held'].includes(error?.auditReason)?error.auditReason:'local_or_transport';hour.httpStatus=Number.isSafeInteger(error?.httpStatus)?error.httpStatus:null;hour.providerCode=Number.isSafeInteger(error?.providerCode)?error.providerCode:null;}}
  const after=await snapshot();if(JSON.stringify(before)!==JSON.stringify(after))throw Error('baseline_changed');
  const report={requestId:encryption.requestId,startedAt:new Date(startedAt).toISOString(),finishedAt:new Date().toISOString(),atomicSnapshot:false,targets:targets.length,observations,held,hour,initialHealth,finalHealth:await readHealth(),paused:true,preparationLocked:true,sourceAndCredentialsUnchanged:true,ownership:before.ownership,messagesSent:0,maySend:false};
  const encrypted=encryptAuditReport(report,encryption.publicKey,encryption.requestId),{ciphertext,...metadata}=encrypted;
