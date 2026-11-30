@@ -547,13 +547,19 @@ export class InstagramClient {
    * rolling-hour check. This reads every conversation page; no text returns. */
   async readRecentOutboundAudit(asOf: number, after?: string) {
     if(!this.isPageLinked()||!Number.isSafeInteger(asOf)||asOf>Date.now()+5000||asOf<Date.now()-600000||after!==undefined&&(!after||after.length>4096))throw Error('Invalid audit interval');
-    const qs=new URLSearchParams({platform:'instagram',fields:'id,updated_time,messages.limit(50){id,from{id},created_time}',limit:'100',...(after?{after}:{})});
+    const qs=new URLSearchParams({platform:'instagram',fields:'id,updated_time',limit:'100',...(after?{after}:{})});
     const body=await this.request<any>('GET',`/${encodeURIComponent(this.webhookNode())}/conversations?${qs}`);
     if(!Array.isArray(body.data)||body.data.length>100)throw Error('Recent conversation listing is unverified');
     const outboundTimes:number[]=[],conversationIds:string[]=[];let coverageComplete=true;
     for(const c of body.data){
-      if(typeof c.id!=='string'||!c.id||!Array.isArray(c.messages?.data))throw Error('Recent message listing is unverified');conversationIds.push(c.id);
+      if(typeof c.id!=='string'||!c.id)throw Error('Recent conversation listing is unverified');conversationIds.push(c.id);
       const updated=Date.parse(c.updated_time);if(!Number.isFinite(updated)||updated>asOf+5000)throw Error('Conversation time is unverified');
+      // Old conversations cannot contain an outbound message in this hour.
+      // Fetch message timestamps only for conversations updated in the window.
+      if(updated<=asOf-3600000)continue;
+      const recent=await this.request<any>('GET',`/${encodeURIComponent(c.id)}?fields=messages.limit(50){id,from{id},created_time}`);
+      if(!Array.isArray(recent.messages?.data))throw Error('Recent message listing is unverified');
+      c.messages=recent.messages;
       let oldest=Infinity;
       for(const m of c.messages.data){const at=Date.parse(m.created_time);if(typeof m.id!=='string'||typeof m.from?.id!=='string'||!Number.isFinite(at)||at>asOf+5000)throw Error('Recent message time is unverified');oldest=Math.min(oldest,at);if([this.igUserId,this.pageId].includes(m.from.id)&&at>asOf-3600000&&at<=asOf)outboundTimes.push(at);}
       if((c.messages.paging?.next&&oldest>asOf-3600000)||(!c.messages.data.length&&updated>asOf-3600000))coverageComplete=false;

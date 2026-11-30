@@ -29,11 +29,11 @@ export function encryptAuditReport(report,publicKey,requestId){
  const bytes=Buffer.concat([c.update(plain),c.final()]);return{requestId,algorithm:'RSA-OAEP-SHA256+AES-256-GCM',wrappedKey:publicEncrypt({key:publicKey,padding:constants.RSA_PKCS1_OAEP_PADDING,oaepHash:'sha256'},key).toString('base64'),iv:iv.toString('base64'),tag:c.getAuthTag().toString('base64'),aad:aad.toString('base64'),plaintextSha256:sha(plain),ciphertext:bytes.toString('base64')};
 }
 async function main(e=process.env){
- const request=JSON.parse(await readFile(new URL(e.PRE_SEND_REFRESH==='1'?'./pre-send-live-refresh-request.json':'./pre-send-audit-request.json',import.meta.url),'utf8'));if(!['apply','audit'].includes(request.phase))return{ok:true,state:'live_audit_waiting_for_exact_candidate',messagesSent:0};
+ const request=JSON.parse(await readFile(new URL(e.PRE_SEND_QUOTA==='1'?'./pre-send-quota-fix-request.json':e.PRE_SEND_REFRESH==='1'?'./pre-send-live-refresh-request.json':'./pre-send-audit-request.json',import.meta.url),'utf8'));if(!['apply','audit'].includes(request.phase))return{ok:true,state:'live_audit_waiting_for_exact_candidate',messagesSent:0};
  if(e.GITHUB_ACTIONS!=='true'||e.GITHUB_REPOSITORY!=='soykufu/ig-harness-oss'||e.GITHUB_REF!=='refs/heads/main'||!e.CLOUDFLARE_API_TOKEN||!e.IG_HARNESS_API_KEY)throw Error('official_runner_required');
  const allTargets=JSON.parse(await readFile(new URL('../apps/worker/src/lib/pre-send-audit-targets.json',import.meta.url),'utf8')).targets;
  const targets=Array.isArray(request.sourceRows)?allTargets.filter(t=>request.sourceRows.includes(t.sourceRow)):allTargets;
- if(!targets.length||request.sourceRows&&(new Set(request.sourceRows).size!==request.sourceRows.length||targets.length!==request.sourceRows.length))throw Error('target_scope_unverified');
+ if(!targets.length&&!request.auditOnlyQuota||request.sourceRows&&(new Set(request.sourceRows).size!==request.sourceRows.length||targets.length!==request.sourceRows.length))throw Error('target_scope_unverified');
  const encryption=JSON.parse(await readFile(new URL('./pre-send-audit-output-key.json',import.meta.url),'utf8'));
  const cf=async(path,sql)=>{const r=await fetch('https://api.cloudflare.com/client/v4'+path,{method:sql?'POST':'GET',headers:{Authorization:'Bearer '+e.CLOUDFLARE_API_TOKEN,...(sql?{'Content-Type':'application/json'}:{})},...(sql?{body:JSON.stringify({sql})}:{}),redirect:'error',signal:AbortSignal.timeout(20000)});const b=await r.json();if(!r.ok||b.success!==true)throw Error('provider_read_failed');return b.result;};
  const query=async sql=>{if(!/^SELECT\b/.test(sql)||sql.includes(';'))throw Error('read_only');return(await cf(`/accounts/${A}/d1/database/${D}/query`,sql))[0].results;};

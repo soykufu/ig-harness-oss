@@ -5,6 +5,7 @@ import {getAccountClient} from '../lib/accounts.js';
 import {requireRole} from '../middleware/role-guard.js';
 import {sha256} from '../lib/security.js';
 import targets from '../lib/pre-send-audit-targets.json';
+import {InstagramApiError,InstagramTransportError} from '@ig-harness/ig-sdk';
 const ACCOUNT='25778413-9bf0-4009-ab16-1922a77f8870';
 export const preSendAudit=new Hono<Env>();
 preSendAudit.get('/api/recruitment/pre-send-hour-audit',requireRole('owner'),async c=>{
@@ -20,7 +21,7 @@ preSendAudit.get('/api/recruitment/pre-send-hour-audit',requireRole('owner'),asy
   const data=await client.readRecentOutboundAudit(asOf,after);
   if(!await stopped())return c.json({success:false,error:'stopped state changed'},409);
   return c.json({success:true,data:{...data,maySend:false}});
- }catch{return c.json({success:false,error:'hour audit held; no retry or send performed'},503);}
+ }catch(error){const reason=error instanceof InstagramApiError?'provider_error':error instanceof InstagramTransportError?'transport':['Recent conversation listing is unverified','Recent message listing is unverified','Conversation time is unverified','Recent message time is unverified','Recent conversation pagination is unverified'].includes(error instanceof Error?error.message:'')?'evidence_unverified':'read_held';return c.json({success:false,error:'hour audit held; no retry or send performed',reason,...(error instanceof InstagramApiError?{providerCode:error.code??null}:{})},503);}
 });
 // A stopped, owner-only observation of the reviewed candidates. No credential
 // rotation, follower creation, receipt, claim, subscription or sending path.
