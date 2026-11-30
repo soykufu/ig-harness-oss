@@ -1,0 +1,30 @@
+name: SOY-KUFU remaining live pre-send reads only
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/soykufu-pre-send-live-refresh.yml','scripts/pre-send-live-refresh-request.json']
+permissions:
+  contents: read
+concurrency:
+  group: soykufu-existing-stopped-admin
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test scripts/pre-send-live-audit.test.mjs
+      - name: Respect provider health and read remaining targets without deployment
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          IG_HARNESS_API_KEY: ${{ secrets.IG_HARNESS_API_KEY }}
+          PRE_SEND_REFRESH: '1'
+        run: node scripts/pre-send-live-audit.mjs
+
