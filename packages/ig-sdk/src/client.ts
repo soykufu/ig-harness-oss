@@ -519,6 +519,50 @@ export class InstagramClient {
     await this.request('GET', `/me/conversations?platform=instagram&limit=1&fields=id`);
   }
 
+  /** Read one exact recipient's current conversation. No pagination URLs or
+   * credentials leave this client, and no read receipt/send operation exists. */
+  async readConversationAudit(recipientId: string, after?: string) {
+    if (!this.isPageLinked() || !/^\d{5,32}$/.test(recipientId) || (after !== undefined && (!after || after.length > 4096))) throw new Error('Invalid audit identity');
+    type Edge = { data?: any[]; paging?: { next?: unknown; cursors?: { after?: unknown } } };
+    const fields = 'id,participants{id},updated_time' + (after ? '' : ',messages.limit(50){id,from{id},created_time,message}');
+    const qs = new URLSearchParams({ platform: 'instagram', user_id: recipientId, fields, limit: '2' });
+    const listing = await this.request<Edge>('GET', `/${encodeURIComponent(this.webhookNode())}/conversations?${qs}`);
+    if (!Array.isArray(listing.data) || listing.data.length !== 1 || listing.paging?.next) throw new Error('Conversation identity is unverified');
+    const conversation = listing.data[0];
+    const participants = conversation?.participants?.data;
+    if (!Array.isArray(participants) || !participants.some(p => [this.igUserId, this.pageId].includes(p.id)) || participants.filter(p => ![this.igUserId, this.pageId].includes(p.id)).length !== 1 || !participants.some(p => p.id === recipientId) || typeof conversation.id !== 'string' || !/^[A-Za-z0-9:_-]{1,256}$/.test(conversation.id)) throw new Error('Conversation identity is unverified');
+    const edge: Edge = after ? await this.request<Edge>('GET', `/${encodeURIComponent(conversation.id)}/messages?${new URLSearchParams({fields:'id,from{id},created_time,message',limit:'50',after})}`) : conversation.messages;
+    if (!edge || !Array.isArray(edge.data) || edge.data.length > 50) throw new Error('Message listing is unverified');
+    const messages = edge.data.map(m => {
+      if (typeof m.id !== 'string' || !m.id || typeof m.from?.id !== 'string' || typeof m.created_time !== 'string' || !Number.isFinite(Date.parse(m.created_time)) || (m.message !== undefined && typeof m.message !== 'string')) throw new Error('Message identity is unverified');
+      const direction = [this.igUserId, this.pageId].includes(m.from.id) ? 'outbound' : m.from.id === recipientId ? 'inbound' : 'unknown';
+      return {id:m.id,at:new Date(m.created_time).toISOString(),direction,text:m.message ?? '',textAvailable:typeof m.message==='string' && m.message.length>0};
+    });
+    const next = edge.paging?.next ? edge.paging?.cursors?.after : null;
+    if (edge.paging?.next && (typeof next !== 'string' || !next || next.length > 4096 || next === after)) throw new Error('Message pagination is unverified');
+    return {conversationId:conversation.id,updatedAt:conversation.updated_time ?? null,messages,nextCursor:typeof next==='string'?next:null,complete:!edge.paging?.next};
+  }
+
+  /** Only aggregate recent account-wide send timestamps for the shared
+   * rolling-hour check. This reads every conversation page; no text returns. */
+  async readRecentOutboundAudit(asOf: number, after?: string) {
+    if(!this.isPageLinked()||!Number.isSafeInteger(asOf)||asOf>Date.now()+5000||asOf<Date.now()-600000||after!==undefined&&(!after||after.length>4096))throw Error('Invalid audit interval');
+    const qs=new URLSearchParams({platform:'instagram',fields:'id,updated_time,messages.limit(50){id,from{id},created_time}',limit:'100',...(after?{after}:{})});
+    const body=await this.request<any>('GET',`/${encodeURIComponent(this.webhookNode())}/conversations?${qs}`);
+    if(!Array.isArray(body.data)||body.data.length>100)throw Error('Recent conversation listing is unverified');
+    const outboundTimes:number[]=[],conversationIds:string[]=[];let coverageComplete=true;
+    for(const c of body.data){
+      if(typeof c.id!=='string'||!c.id||!Array.isArray(c.messages?.data))throw Error('Recent message listing is unverified');conversationIds.push(c.id);
+      const updated=Date.parse(c.updated_time);if(!Number.isFinite(updated)||updated>asOf+5000)throw Error('Conversation time is unverified');
+      let oldest=Infinity;
+      for(const m of c.messages.data){const at=Date.parse(m.created_time);if(typeof m.id!=='string'||typeof m.from?.id!=='string'||!Number.isFinite(at)||at>asOf+5000)throw Error('Recent message time is unverified');oldest=Math.min(oldest,at);if([this.igUserId,this.pageId].includes(m.from.id)&&at>asOf-3600000&&at<=asOf)outboundTimes.push(at);}
+      if((c.messages.paging?.next&&oldest>asOf-3600000)||(!c.messages.data.length&&updated>asOf-3600000))coverageComplete=false;
+    }
+    const next=body.paging?.next?body.paging?.cursors?.after:null;
+    if(body.paging?.next&&(typeof next!=='string'||!next||next.length>4096||next===after))throw Error('Recent conversation pagination is unverified');
+    return{conversationIds,outboundTimes,coverageComplete,nextCursor:typeof next==='string'?next:null,complete:!body.paging?.next,asOf};
+  }
+
   /** Read-only probe that requires instagram_business_manage_comments. */
   async probeMediaComments(mediaId: string): Promise<void> {
     await this.request('GET', `/${encodeURIComponent(mediaId)}/comments?fields=id&limit=1`);

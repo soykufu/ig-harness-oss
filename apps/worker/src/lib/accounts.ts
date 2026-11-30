@@ -193,7 +193,7 @@ export async function getAccountClient(
   env: AccountEnv,
   db: D1Database,
   account: IgAccount,
-  options: { forHealthProbe?: boolean; skipTokenRefresh?: boolean; recruitmentOperation?: { key: string; ownerEpoch: string; definitionVersion?: string; subjectVersion?: string; humanReply?: HumanReplyInput; richTest?: RecruitmentRichTest; gateFollowup?:GateFollowupProof;gatePostback?:GatePostbackProof;gateCta?:GateCtaProof } } = {},
+  options: { forHealthProbe?: boolean; skipTokenRefresh?: boolean; noReadRetry?: boolean; recruitmentOperation?: { key: string; ownerEpoch: string; definitionVersion?: string; subjectVersion?: string; humanReply?: HumanReplyInput; richTest?: RecruitmentRichTest; gateFollowup?:GateFollowupProof;gatePostback?:GatePostbackProof;gateCta?:GateCtaProof } } = {},
 ): Promise<InstagramClient> {
   await assertGraphAvailable(db,account.id);
   if (!options.forHealthProbe) {
@@ -223,7 +223,7 @@ export async function getAccountClient(
     await assertOutboundAllowed(db);
     if (env.RECRUITMENT_LEDGER_ENFORCEMENT === '1' && !options.recruitmentOperation?.key) throw new Error('Recruitment operation key required');
   };
-  const client = new InstagramClient({ accessToken:token,igUserId:account.ig_user_id,connectionType:accountConnectionType(account),pageId:account.page_id ?? null,apiVersion:env.IG_GRAPH_API_VERSION,appSecret:proofSecret,
+  const client = new InstagramClient({ accessToken:token,igUserId:account.ig_user_id,connectionType:accountConnectionType(account),pageId:account.page_id ?? null,apiVersion:env.IG_GRAPH_API_VERSION,appSecret:proofSecret,maxReadRetries:options.noReadRetry?0:undefined,
     messageLifecycle: env.RECRUITMENT_LEDGER_ENFORCEMENT === '1' ? recruitmentMessageLifecycle(db, account.id, options.recruitmentOperation, guard) : undefined,
     transformMessage: async (recipientId, message, recipient) => {
       let igsid = recipientId;
@@ -279,3 +279,4 @@ export function recruitmentJobClientFactory(env: AccountEnv | undefined, db: D1D
 }
 
 export const commentJobClientFactory = recruitmentJobClientFactory;
+

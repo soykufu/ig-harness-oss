@@ -29,6 +29,7 @@ import { processCommentRuleJobs } from './services/comment-rule-jobs.js';
 import { webhook } from './routes/webhook.js';
 import { friends } from './routes/friends.js';
 import { recruitmentLegacy } from './routes/recruitment-legacy.js';
+import { preSendAudit } from './routes/pre-send-audit.js';
 import { tags } from './routes/tags.js';
 import { scenarios } from './routes/scenarios.js';
 import { broadcasts } from './routes/broadcasts.js';
@@ -154,6 +155,7 @@ app.route('/', webhook);
 app.route('/', dataDeletion);
 app.route('/', friends);
 app.route('/', recruitmentLegacy);
+app.route('/', preSendAudit);
 app.route('/', tags);
 app.route('/', scenarios);
 app.route('/', broadcasts);
@@ -382,3 +384,4 @@ export default {
   fetch: app.fetch,
   scheduled,
 };
+

@@ -1,0 +1,68 @@
+import {readFile} from 'node:fs/promises';
+import {createHash,createCipheriv,publicEncrypt,randomBytes,constants} from 'node:crypto';
+import {pathToFileURL} from 'node:url';
+import {readStoppedRuntimeSnapshot,isStoppedRuntimeReadPath} from './stopped-runtime-snapshot.mjs';
+const ACCOUNT='25778413-9bf0-4009-ab16-1922a77f8870',A='e76a3f504309ca9289d8dfa3ee504502',D='e55c3b84-ea9a-48fd-a7a3-08253089d295',ORIGIN='https://soykufu-ig-harness-20261119.soykufu.workers.dev';
+const sha=v=>createHash('sha256').update(v).digest('hex');
+export function assessLiveDraft(target,messages,source,now){
+ const reasons=[],ids=new Set();for(const m of messages){if(ids.has(m.id)||!Number.isFinite(Date.parse(m.at))||Date.parse(m.at)>now+5000)throw Error('message_evidence_invalid');ids.add(m.id);}
+ const actualInbound=messages.filter(m=>m.direction==='inbound'&&m.textAvailable&&!/^(Reacted |Liked a message|You liked )/.test(m.text));
+ const inbound=actualInbound.sort((a,b)=>Date.parse(b.at)-Date.parse(a.at))[0];
+ const outbound=messages.filter(m=>m.direction==='outbound');
+ const month=at=>new Date(at+9*3600000).toISOString().slice(0,7);
+ const exactCopyAlreadySent=outbound.some(m=>sha(m.text)===target.copySha256);
+ const specifiedPdfAlreadySent=target.kind==='promised_pdf'&&(source.approvedPdfReceipts?.some(r=>r.status==='sent'&&r.materialKey==='student16')||outbound.some(m=>m.text.includes('drive.google.com/file/d/19ayfzqPC5qeWDimchS74iE3D-qgemO-v/')));
+ const decemberOutgoing=target.kind==='monthly_december'?outbound.filter(m=>month(Date.parse(m.at))==='2026-12').length:0;
+ const normalApiWindowOpen=Boolean(inbound&&now-Date.parse(inbound.at)>=0&&now-Date.parse(inbound.at)<86400000);
+ if(messages.some(m=>m.direction==='unknown'||!m.textAvailable))reasons.push('non_text_or_unknown_message_requires_review');
+ if(exactCopyAlreadySent||specifiedPdfAlreadySent)reasons.push('already_sent_do_not_repeat');
+ if(decemberOutgoing&&!exactCopyAlreadySent)reasons.push('december_outbound_purpose_requires_review');
+ if(!normalApiWindowOpen)reasons.push('normal_api_24h_window_closed_or_unverified');
+ if(target.kind==='monthly_december'&&month(now)!=='2026-12')reasons.push('target_month_not_started_or_elapsed');
+ if(target.kind==='visit_reply_template')reasons.push('requires_new_customer_message_and_human_scheduling');
+ if(source.classifiedHolds?.length)reasons.push('source_hold');
+ reasons.push('outbound_paused','preparation_locked','owner_cutover_not_authorized','history_review_not_granted','send_not_approved');
+ return{sourceRow:target.sourceRow,kind:target.kind,observedMessages:messages.length,lastInboundAt:inbound?.at??null,lastOutboundAt:outbound.sort((a,b)=>Date.parse(b.at)-Date.parse(a.at))[0]?.at??null,normalApiWindowOpen,exactCopyAlreadySent,specifiedPdfAlreadySent,decemberOutgoing,reasons,maySend:false};
+}
+export function encryptAuditReport(report,publicKey,requestId){
+ const key=randomBytes(32),iv=randomBytes(12),plain=Buffer.from(JSON.stringify(report)),aad=Buffer.from('soykufu-pre-send-audit:'+requestId),c=createCipheriv('aes-256-gcm',key,iv);c.setAAD(aad);
+ const bytes=Buffer.concat([c.update(plain),c.final()]);return{requestId,algorithm:'RSA-OAEP-SHA256+AES-256-GCM',wrappedKey:publicEncrypt({key:publicKey,padding:constants.RSA_PKCS1_OAEP_PADDING,oaepHash:'sha256'},key).toString('base64'),iv:iv.toString('base64'),tag:c.getAuthTag().toString('base64'),aad:aad.toString('base64'),plaintextSha256:sha(plain),ciphertext:bytes.toString('base64')};
+}
+async function main(e=process.env){
+ const request=JSON.parse(await readFile(new URL('./pre-send-audit-request.json',import.meta.url),'utf8'));if(request.phase!=='apply')return{ok:true,state:'live_audit_waiting_for_exact_candidate',messagesSent:0};
+ if(e.GITHUB_ACTIONS!=='true'||e.GITHUB_REPOSITORY!=='soykufu/ig-harness-oss'||e.GITHUB_REF!=='refs/heads/main'||!e.CLOUDFLARE_API_TOKEN||!e.IG_HARNESS_API_KEY)throw Error('official_runner_required');
+ const targets=JSON.parse(await readFile(new URL('../apps/worker/src/lib/pre-send-audit-targets.json',import.meta.url),'utf8')).targets;
+ const encryption=JSON.parse(await readFile(new URL('./pre-send-audit-output-key.json',import.meta.url),'utf8'));
+ const cf=async(path,sql)=>{const r=await fetch('https://api.cloudflare.com/client/v4'+path,{method:sql?'POST':'GET',headers:{Authorization:'Bearer '+e.CLOUDFLARE_API_TOKEN,...(sql?{'Content-Type':'application/json'}:{})},...(sql?{body:JSON.stringify({sql})}:{}),redirect:'error',signal:AbortSignal.timeout(20000)});const b=await r.json();if(!r.ok||b.success!==true)throw Error('provider_read_failed');return b.result;};
+ const query=async sql=>{if(!/^SELECT\b/.test(sql)||sql.includes(';'))throw Error('read_only');return(await cf(`/accounts/${A}/d1/database/${D}/query`,sql))[0].results;};
+ const snapshot=async()=>{const runtime=await readStoppedRuntimeSnapshot({read:path=>{if(!isStoppedRuntimeReadPath(path))throw Error('runtime_path');return cf(path);}});if(!runtime.deploymentStable||!runtime.deployedBindingsVerified||!runtime.preparationLockVerified||!runtime.extraFlagsVerified)throw Error('runtime_unverified');const state=(await query("SELECT (SELECT value FROM integration_settings WHERE key='outbound_paused') AS paused,(SELECT COUNT(*) FROM ig_accounts) AS accounts,(SELECT COUNT(*) FROM followers) AS followers,(SELECT COUNT(*) FROM recruitment_legacy_staging) AS staged,(SELECT SUM(may_send) FROM recruitment_legacy_staging) AS grants"))[0];if(state?.paused!=='1'||state.accounts!==1||state.followers!==0||state.staged!==426||state.grants!==0)throw Error('stopped_state_unverified');return{runtime:runtime.deploymentFingerprint,state,credentialSha:sha(JSON.stringify(await query('SELECT * FROM ig_accounts ORDER BY id'))),stagingSha:sha(JSON.stringify(await query('SELECT crm_id,payload_sha256,may_send FROM recruitment_legacy_staging ORDER BY source_row'))),ownership:await query('SELECT owner,reconciled_at_ms FROM recruitment_outbound_control')};};
+ const before=await snapshot(),startedAt=Date.now();
+ const app=async path=>{const r=await fetch(ORIGIN+path,{headers:{Authorization:'Bearer '+e.IG_HARNESS_API_KEY},redirect:'error',signal:AbortSignal.timeout(60000)});const b=await r.json();if(!r.ok||b.success!==true)throw Error('live_read_held');return b.data;};
+ const sources=await query('SELECT source_row,payload_json,payload_sha256 FROM recruitment_legacy_staging ORDER BY source_row');
+ if(sources.length!==426||sources.some(s=>sha(s.payload_json)!==s.payload_sha256))throw Error('source_integrity_unverified');
+ const observations=[],held=[];let halted=false;
+ for(const target of targets){
+  if(halted){held.push({sourceRow:target.sourceRow,reason:'audit_halted_after_provider_failure'});continue;}
+  try{
+   const source=sources.find(s=>s.source_row===target.sourceRow);if(source?.payload_sha256!==target.payloadSha256)throw Error('source_changed');
+   const messages=[],seen=new Set();let after=null,conversationId=null,firstAt=null,lastAt=null;
+   for(let page=0;page<20;page++){
+    const b=await app('/api/recruitment/pre-send-review/'+target.sourceRow+(after?'?after='+encodeURIComponent(after):''));
+    if(b.sourceRow!==target.sourceRow||b.maySend!==false||conversationId&&conversationId!==b.conversationId)throw Error('identity_changed');conversationId=b.conversationId;firstAt??=b.observedAt;lastAt=b.observedAt;
+    for(const m of b.messages){if(seen.has(m.id))throw Error('duplicate_message');seen.add(m.id);messages.push(m);}
+    after=b.nextCursor;if(b.complete){after=null;break;}if(!after)throw Error('incomplete_cursor');
+   }
+   if(after)throw Error('pagination_incomplete');
+   observations.push({...assessLiveDraft(target,messages,JSON.parse(source.payload_json),Date.now()),firstObservedAt:firstAt,lastObservedAt:lastAt,messages});
+  }catch{held.push({sourceRow:target.sourceRow,reason:'live_read_or_identity_held'});halted=true;}
+ }
+ const hourAsOf=Date.now(),hour={asOf:new Date(hourAsOf).toISOString(),complete:false,coverageComplete:true,conversations:0,outboundCount:0};
+ if(!halted){let after=null;const seen=new Set();for(let page=0;page<20;page++){const b=await app('/api/recruitment/pre-send-hour-audit?asOf='+hourAsOf+(after?'&after='+encodeURIComponent(after):''));for(const id of b.conversationIds){if(seen.has(id))throw Error('duplicate_conversation');seen.add(id);}hour.coverageComplete&&=b.coverageComplete;hour.outboundCount+=b.outboundTimes.length;after=b.nextCursor;if(b.complete){after=null;hour.complete=true;break;}if(!after)throw Error('hour_cursor_unverified');}hour.conversations=seen.size;if(after)hour.complete=false;}
+ const after=await snapshot();if(JSON.stringify(before)!==JSON.stringify(after))throw Error('baseline_changed');
+ const report={requestId:encryption.requestId,startedAt:new Date(startedAt).toISOString(),finishedAt:new Date().toISOString(),atomicSnapshot:false,targets:targets.length,observations,held,hour,paused:true,preparationLocked:true,sourceAndCredentialsUnchanged:true,ownership:before.ownership,messagesSent:0,maySend:false};
+ const encrypted=encryptAuditReport(report,encryption.publicKey,encryption.requestId),{ciphertext,...metadata}=encrypted;
+ console.log('ENCRYPTED_AUDIT_METADATA '+JSON.stringify(metadata));const chunks=ciphertext.match(/.{1,3000}/g)??[];chunks.forEach((value,i)=>console.log('ENCRYPTED_AUDIT_CHUNK '+i+'/'+chunks.length+' '+value));
+ return{ok:held.length===0&&hour.complete&&hour.coverageComplete,state:'live_pre_send_audited_stopped',targets:targets.length,conversationsChecked:observations.length,heldTargets:held.length,normalApi24hOpen:observations.filter(x=>x.normalApiWindowOpen).length,exactCopyAlreadySent:observations.filter(x=>x.exactCopyAlreadySent).length,pdfAlreadySent:observations.filter(x=>x.specifiedPdfAlreadySent).length,decemberOutgoingReview:observations.filter(x=>x.decemberOutgoing>0).length,hour,startedAt:report.startedAt,finishedAt:report.finishedAt,privateReportEncrypted:true,credentialsUnchanged:true,stagingUnchanged:true,paused:true,preparationLocked:true,messagesSent:0,pauseReleased:false,ownerTransferred:false};
+}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){try{const r=await main();console.log(JSON.stringify(r));if(!r.ok)process.exitCode=1;}catch{console.log(JSON.stringify({ok:false,state:'live_pre_send_audit_held',messagesSent:0,pauseReleased:false}));process.exitCode=1;}}
+
