@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/soykufu-pre-send-live-refresh.yml','scripts/pre-send-live-refresh-request.json']
+    paths: ['.github/workflows/soykufu-pre-send-live-refresh.yml','scripts/pre-send-live-refresh-request.json','scripts/pre-send-live-audit.mjs','scripts/pre-send-live-audit.test.mjs']
 permissions:
   contents: read
 concurrency:

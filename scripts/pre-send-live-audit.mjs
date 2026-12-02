@@ -4,9 +4,13 @@ import {pathToFileURL} from 'node:url';
 import {readStoppedRuntimeSnapshot,isStoppedRuntimeReadPath} from './stopped-runtime-snapshot.mjs';
 const ACCOUNT='25778413-9bf0-4009-ab16-1922a77f8870',A='e76a3f504309ca9289d8dfa3ee504502',D='e55c3b84-ea9a-48fd-a7a3-08253089d295',ORIGIN='https://soykufu-ig-harness-20261119.soykufu.workers.dev';
 const sha=v=>createHash('sha256').update(v).digest('hex');
-export async function readHourPageOnce(path,{read,healthy,allow,onReread}){
+export async function readHourPageOnce(path,{read,healthy,allow,onReread,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
  try{return await read(path);}catch(error){
   if(error?.auditReason!=='transport'||allow!==true||!await healthy())throw error;
+  // Retry only this idempotent GET, after a cooldown. Never retry provider,
+  // authentication, rate-limit, evidence or mutation failures.
+  await sleep(3000);
+  if(!await healthy())throw error;
   onReread();return read(path);
  }
 }
