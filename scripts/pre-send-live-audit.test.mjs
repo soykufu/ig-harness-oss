@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,generateKeyPairSync,privateDecrypt,createDecipheriv,constants} from 'node:crypto';
-import {assessLiveDraft,encryptAuditReport,readHourPageOnce} from './pre-send-live-audit.mjs';
+import {assessLiveDraft,encryptAuditReport,readHourPageOnce,collectHourAudit} from './pre-send-live-audit.mjs';
 const now=Date.parse('2026-11-30T01:00:00Z'),hash=x=>createHash('sha256').update(x).digest('hex');
 const target={sourceRow:354,kind:'promised_pdf',copySha256:hash('copy')};
 const message=(patch={})=>({id:'a',at:new Date(now-1000).toISOString(),direction:'inbound',text:'normal customer message',textAvailable:true,...patch});
@@ -19,7 +19,7 @@ test('a second transport failure is returned without a third attempt',async()=>{
 
 test('transport recovery waits before rereading the identical page and checks health again',async()=>{
  const sequence=[];let reads=0;const path='/safe?asOf=123&after=opaque';
- const result=await readHourPageOnce(path,{allow:true,healthy:async()=>{sequence.push('health');return true;},sleep:async ms=>{assert.equal(ms,3000);sequence.push('cooldown');},onReread:()=>sequence.push('reread'),read:async p=>{assert.equal(p,path);sequence.push('read');if(++reads===1)throw Object.assign(Error('transport'),{auditReason:'transport'});return {complete:true};}});
+ const result=await readHourPageOnce(path,{allow:true,healthy:async()=>{sequence.push('health');return true;},sleep:async ms=>{assert.equal(ms,15000);sequence.push('cooldown');},onReread:()=>sequence.push('reread'),read:async p=>{assert.equal(p,path);sequence.push('read');if(++reads===1)throw Object.assign(Error('transport'),{auditReason:'transport'});return {complete:true};}});
  assert.deepEqual(sequence,['read','health','cooldown','health','reread','read']);assert.equal(result.complete,true);
 });
 test('a backoff beginning during cooldown prevents the second request',async()=>{
@@ -31,3 +31,41 @@ test('successful reads and non-transport failures never enter cooldown',async()=
  assert.deepEqual(await readHourPageOnce('/safe',{allow:true,read:async()=>({complete:true}),healthy:()=>assert.fail(),sleep:()=>assert.fail(),onReread:()=>assert.fail()}),{complete:true});
  for(const auditReason of ['provider_error','evidence_unverified','read_held']){let calls=0;await assert.rejects(readHourPageOnce('/safe',{allow:true,read:async()=>{calls++;throw Object.assign(Error('held'),{auditReason});},healthy:()=>assert.fail(),sleep:()=>assert.fail(),onReread:()=>assert.fail()}));assert.equal(calls,1);}
 });
+
+const hourPage=(i,patch={})=>({asOf:now,maySend:false,conversationIds:[`conversation-${i}`],outboundTimes:i===0?[now-1000]:[],coverageComplete:true,nextCursor:i===1?null:`cursor-${i+1}`,complete:i===1,...patch});
+test('paced full traversal recovers page 12 without skipping or double-counting it',async()=>{
+ const attempts=new Map(),waits=[];let index=0;
+ const result=await collectHourAudit(now,{allow:true,healthy:async()=>true,sleep:async ms=>waits.push(ms),now:()=>now,read:async path=>{
+  const url=new URL(path,'https://example.invalid');assert.equal(Number(url.searchParams.get('asOf')),now);assert.equal(url.searchParams.get('after'),index?`cursor-${index}`:null);
+  const n=(attempts.get(path)??0)+1;attempts.set(path,n);if(index===11&&n===1)throw Object.assign(Error('transport'),{auditReason:'transport'});
+  const i=index++;return hourPage(i,{conversationIds:Array.from({length:i===16?20:50},(_,j)=>`${i}-${j}`),nextCursor:i===16?null:`cursor-${i+1}`,complete:i===16});
+ }});
+ assert.equal(result.complete,true);assert.equal(result.coverageComplete,true);assert.equal(result.conversations,820);assert.equal(result.pagesRead,17);assert.equal(result.outboundCount,1);assert.equal(result.lastOutboundAt,new Date(now-1000).toISOString());assert.equal(result.transportOnlyRereads,1);assert.equal(waits.filter(x=>x===1000).length,16);assert.equal(waits.filter(x=>x===15000).length,1);assert.equal(attempts.size,17);assert.equal([...attempts.values()].filter(x=>x===2).length,1);
+ assert(!JSON.stringify(result).includes('cursor-'));assert(!JSON.stringify(result).includes('conversation-'));
+});
+test('two failures on page 12 leave the whole audit held with only 11 committed pages',async()=>{
+ let index=0,failedReads=0;
+ const result=await collectHourAudit(now,{allow:true,healthy:async()=>true,sleep:async()=>{},read:async()=>{if(index===11){failedReads++;throw Object.assign(Error('transport'),{auditReason:'transport',httpStatus:503});}const i=index++;return hourPage(i,{conversationIds:Array.from({length:50},(_,j)=>`${i}-${j}`),complete:false,nextCursor:`cursor-${i+1}`});}});
+ assert.equal(result.complete,false);assert.equal(result.conversations,550);assert.equal(result.pagesRead,11);assert.equal(result.failedPage,12);assert.equal(result.httpStatus,503);assert.equal(result.diagnostic,'transport');assert.equal(failedReads,2);assert.equal(result.transportOnlyRereads,1);assert.equal(result.outboundCount,1);
+});
+test('new provider backoff after page spacing stops before the next read',async()=>{
+ let reads=0,health=true;
+ const result=await collectHourAudit(now,{allow:true,healthy:async()=>health,sleep:async ms=>{assert.equal(ms,1000);health=false;},read:async()=>{reads++;return hourPage(0);}});
+ assert.equal(result.complete,false);assert.equal(result.pagesRead,1);assert.equal(reads,1);assert.equal(result.diagnostic,'read_held');
+});
+test('changed interval, duplicate identity, cursor cycles and invalid times cannot complete an audit',async()=>{
+ for(const patch of [{asOf:now+1},{conversationIds:['same','same']},{outboundTimes:[now+1]},{outboundTimes:[now-3600000]},{outboundTimes:['not-a-time']},{complete:false,nextCursor:''},{complete:true,nextCursor:'unexpected'},{maySend:true}]){
+  const result=await collectHourAudit(now,{allow:true,healthy:async()=>true,sleep:async()=>{},read:async()=>hourPage(0,patch)});
+  assert.equal(result.complete,false);assert.equal(result.pagesRead,0);assert.equal(result.outboundCount,0);
+ }
+ let i=0;const cycle=await collectHourAudit(now,{allow:true,healthy:async()=>true,sleep:async()=>{},read:async()=>hourPage(i++,{complete:false,nextCursor:'repeat'})});assert.equal(cycle.complete,false);assert.equal(cycle.pagesRead,1);
+});
+test('audit wall-time budget stops traversal rather than carrying stale evidence forward',async()=>{
+ let elapsed=0,reads=0;const result=await collectHourAudit(now,{allow:true,healthy:async()=>true,now:()=>now+elapsed,sleep:async()=>{elapsed=270001;},read:async()=>{reads++;return hourPage(0);}});
+ assert.equal(result.complete,false);assert.equal(result.pagesRead,1);assert.equal(reads,1);
+});
+test('complete pagination still preserves incomplete message coverage and provider failures never retry',async()=>{
+ const partial=await collectHourAudit(now,{allow:true,healthy:async()=>true,sleep:async()=>{},read:async()=>hourPage(0,{complete:true,nextCursor:null,coverageComplete:false})});assert.equal(partial.complete,true);assert.equal(partial.coverageComplete,false);
+ let reads=0;const held=await collectHourAudit(now,{allow:true,healthy:async()=>true,sleep:async()=>assert.fail(),read:async()=>{reads++;throw Object.assign(Error('provider'),{auditReason:'provider_error',providerCode:4});}});assert.equal(held.complete,false);assert.equal(held.providerCode,4);assert.equal(reads,1);assert.equal(held.transportOnlyRereads,0);
+});
+
