@@ -9,10 +9,38 @@ export async function readHourPageOnce(path,{read,healthy,allow,onReread,sleep=m
   if(error?.auditReason!=='transport'||allow!==true||!await healthy())throw error;
   // Retry only this idempotent GET, after a cooldown. Never retry provider,
   // authentication, rate-limit, evidence or mutation failures.
-  await sleep(3000);
+  await sleep(15000);
   if(!await healthy())throw error;
   onReread();return read(path);
  }
+}
+export async function collectHourAudit(asOf,{read,healthy,allow,onReread=()=>{},sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now}){
+ const hour={asOf:new Date(asOf).toISOString(),complete:false,coverageComplete:true,conversations:0,pagesRead:0,transportOnlyRereads:0,outboundCount:0,lastOutboundAt:null,pageTimings:[]};
+ const seen=new Set(),cursors=new Set();let after=null;const started=now();
+ try{
+  for(let page=0;page<20;page++){
+   // Space the read-only pages instead of sending a burst to the provider.
+   if(page)await sleep(1000);
+   if(now()-started>270000)throw Error('hour_read_budget_exceeded');
+   if(!await healthy())throw Object.assign(Error('provider_unavailable'),{auditReason:'read_held'});
+   const path='/api/recruitment/pre-send-hour-audit?asOf='+asOf+(after?'&after='+encodeURIComponent(after):'');
+   const pageStarted=now();let rereads=0;
+   const b=await readHourPageOnce(path,{read,healthy,allow,sleep,onReread:()=>{rereads++;hour.transportOnlyRereads++;onReread();}});
+   if(b?.asOf!==asOf||b.maySend!==false||!Array.isArray(b.conversationIds)||b.conversationIds.length>100||!Array.isArray(b.outboundTimes)||typeof b.coverageComplete!=='boolean'||typeof b.complete!=='boolean')throw Error('hour_page_unverified');
+   const pageIds=new Set();for(const id of b.conversationIds){if(typeof id!=='string'||!id||seen.has(id)||pageIds.has(id))throw Error('duplicate_or_invalid_conversation');pageIds.add(id);}
+   for(const at of b.outboundTimes)if(!Number.isSafeInteger(at)||at<=asOf-3600000||at>asOf)throw Error('outbound_time_unverified');
+   const next=b.nextCursor;
+   if(b.complete?next!==null:typeof next!=='string'||!next||next.length>4096||next===after||cursors.has(next))throw Error('hour_cursor_unverified');
+   // Commit only a fully validated page, so a failed reread cannot double-count.
+   for(const id of pageIds)seen.add(id);
+   hour.conversations=seen.size;hour.pagesRead++;hour.coverageComplete&&=b.coverageComplete;hour.outboundCount+=b.outboundTimes.length;
+   for(const at of b.outboundTimes)if(hour.lastOutboundAt===null||at>Date.parse(hour.lastOutboundAt))hour.lastOutboundAt=new Date(at).toISOString();
+   hour.pageTimings.push({page:page+1,elapsedMs:Math.max(0,now()-pageStarted),rereads});
+   if(b.complete){hour.complete=true;break;}
+   cursors.add(next);after=next;
+  }
+ }catch(error){hour.complete=false;hour.reason='global_recent_outbound_read_held';hour.diagnostic=['provider_error','transport','evidence_unverified','read_held'].includes(error?.auditReason)?error.auditReason:'local_or_transport';hour.httpStatus=Number.isSafeInteger(error?.httpStatus)?error.httpStatus:null;hour.providerCode=Number.isSafeInteger(error?.providerCode)?error.providerCode:null;hour.failedPage=hour.pagesRead+1;}
+ return hour;
 }
 export function assessLiveDraft(target,messages,source,now){
  const reasons=[],ids=new Set();for(const m of messages){if(ids.has(m.id)||!Number.isFinite(Date.parse(m.at))||Date.parse(m.at)>now+5000)throw Error('message_evidence_invalid');ids.add(m.id);}
@@ -70,13 +98,15 @@ async function main(e=process.env){
    observations.push({...assessLiveDraft(target,messages,JSON.parse(source.payload_json),Date.now()),firstObservedAt:firstAt,lastObservedAt:lastAt,messages});
   }catch{held.push({sourceRow:target.sourceRow,reason:'live_read_or_identity_held'});halted=!(await readHealth()).available;}
  }
- const hourAsOf=Date.now(),hour={asOf:new Date(hourAsOf).toISOString(),complete:false,coverageComplete:true,conversations:0,pagesRead:0,transportOnlyRereads:0,outboundCount:0};
- if(!halted){try{const readHour=path=>readHourPageOnce(path,{read:app,healthy:async()=>(await readHealth()).available,allow:request.transportReobserve===1,onReread:()=>hour.transportOnlyRereads++});let after=null;const seen=new Set();for(let page=0;page<20;page++){const b=await readHour('/api/recruitment/pre-send-hour-audit?asOf='+hourAsOf+(after?'&after='+encodeURIComponent(after):''));for(const id of b.conversationIds){if(seen.has(id))throw Error('duplicate_conversation');seen.add(id);}hour.conversations=seen.size;hour.pagesRead++;hour.coverageComplete&&=b.coverageComplete;hour.outboundCount+=b.outboundTimes.length;after=b.nextCursor;if(b.complete){after=null;hour.complete=true;break;}if(!after)throw Error('hour_cursor_unverified');}hour.conversations=seen.size;if(after)hour.complete=false;}catch(error){hour.complete=false;hour.reason='global_recent_outbound_read_held';hour.diagnostic=['provider_error','transport','evidence_unverified','read_held'].includes(error?.auditReason)?error.auditReason:'local_or_transport';hour.httpStatus=Number.isSafeInteger(error?.httpStatus)?error.httpStatus:null;hour.providerCode=Number.isSafeInteger(error?.providerCode)?error.providerCode:null;}}
+ const hourAsOf=Date.now();
+ const hour=halted?{asOf:new Date(hourAsOf).toISOString(),complete:false,coverageComplete:false,conversations:0,pagesRead:0,transportOnlyRereads:0,outboundCount:0}:await collectHourAudit(hourAsOf,{read:app,healthy:async()=>(await readHealth()).available,allow:request.transportReobserve===1});
  const after=await snapshot();if(JSON.stringify(before)!==JSON.stringify(after))throw Error('baseline_changed');
- const report={requestId:encryption.requestId,startedAt:new Date(startedAt).toISOString(),finishedAt:new Date().toISOString(),atomicSnapshot:false,targets:targets.length,observations,held,hour,initialHealth,finalHealth:await readHealth(),paused:true,preparationLocked:true,sourceAndCredentialsUnchanged:true,ownership:before.ownership,messagesSent:0,maySend:false};
+ const finalHealth=await readHealth();
+ const report={requestId:encryption.requestId,startedAt:new Date(startedAt).toISOString(),finishedAt:new Date().toISOString(),atomicSnapshot:false,targets:targets.length,observations,held,hour,initialHealth,finalHealth,paused:true,preparationLocked:true,sourceAndCredentialsUnchanged:true,ownership:before.ownership,messagesSent:0,maySend:false};
  const encrypted=encryptAuditReport(report,encryption.publicKey,encryption.requestId),{ciphertext,...metadata}=encrypted;
  console.log('ENCRYPTED_AUDIT_METADATA '+JSON.stringify(metadata));const chunks=ciphertext.match(/.{1,3000}/g)??[];chunks.forEach((value,i)=>console.log('ENCRYPTED_AUDIT_CHUNK '+i+'/'+chunks.length+' '+value));
- return{ok:held.length===0&&hour.complete&&hour.coverageComplete,state:'live_pre_send_audited_stopped',targets:targets.length,conversationsChecked:observations.length,heldTargets:held.length,normalApi24hOpen:observations.filter(x=>x.normalApiWindowOpen).length,exactCopyAlreadySent:observations.filter(x=>x.exactCopyAlreadySent).length,pdfAlreadySent:observations.filter(x=>x.specifiedPdfAlreadySent).length,decemberOutgoingReview:observations.filter(x=>x.decemberOutgoing>0).length,hour,startedAt:report.startedAt,finishedAt:report.finishedAt,providerHealth:initialHealth,privateReportEncrypted:true,credentialsUnchanged:true,stagingUnchanged:true,paused:true,preparationLocked:true,messagesSent:0,pauseReleased:false,ownerTransferred:false};
+ return{ok:held.length===0&&hour.complete&&hour.coverageComplete&&finalHealth.available,state:'live_pre_send_audited_stopped',targets:targets.length,conversationsChecked:observations.length,heldTargets:held.length,normalApi24hOpen:observations.filter(x=>x.normalApiWindowOpen).length,exactCopyAlreadySent:observations.filter(x=>x.exactCopyAlreadySent).length,pdfAlreadySent:observations.filter(x=>x.specifiedPdfAlreadySent).length,decemberOutgoingReview:observations.filter(x=>x.decemberOutgoing>0).length,hour,startedAt:report.startedAt,finishedAt:report.finishedAt,providerHealth:finalHealth,privateReportEncrypted:true,credentialsUnchanged:true,stagingUnchanged:true,paused:true,preparationLocked:true,messagesSent:0,pauseReleased:false,ownerTransferred:false};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){try{const r=await main();console.log(JSON.stringify(r));if(!r.ok)process.exitCode=1;}catch{console.log(JSON.stringify({ok:false,state:'live_pre_send_audit_held',messagesSent:0,pauseReleased:false}));process.exitCode=1;}}
+
 
