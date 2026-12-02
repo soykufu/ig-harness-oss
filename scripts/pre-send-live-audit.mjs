@@ -4,19 +4,26 @@ import {pathToFileURL} from 'node:url';
 import {readStoppedRuntimeSnapshot,isStoppedRuntimeReadPath} from './stopped-runtime-snapshot.mjs';
 const ACCOUNT='25778413-9bf0-4009-ab16-1922a77f8870',A='e76a3f504309ca9289d8dfa3ee504502',D='e55c3b84-ea9a-48fd-a7a3-08253089d295',ORIGIN='https://soykufu-ig-harness-20261119.soykufu.workers.dev';
 const sha=v=>createHash('sha256').update(v).digest('hex');
-export async function readHourPageOnce(path,{read,healthy,allow,onReread,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
- try{return await read(path);}catch(error){
-  if(error?.auditReason!=='transport'||allow!==true||!await healthy())throw error;
-  // Retry only this idempotent GET, after a cooldown. Never retry provider,
-  // authentication, rate-limit, evidence or mutation failures.
-  await sleep(15000);
-  if(!await healthy())throw error;
-  onReread();return read(path);
+export async function readHourPageOnce(path,{read,healthy,allow,onReread,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now,deadline=now()+270000}){
+ // At most three identical GETs. Recover consecutive transport failures in
+ // place instead of discarding the verified prefix and restarting page one.
+ const waits=[15000,30000];
+ const budget=()=>{if(now()>=deadline)throw Error('hour_read_budget_exceeded');};
+ for(let attempt=0;;attempt++){
+  budget();
+  try{const result=await read(path);budget();return result;}catch(error){
+   if(error?.auditReason!=='transport'||allow!==true||attempt>=waits.length||!await healthy())throw error;
+   const wait=waits[attempt];
+   if(now()+wait>=deadline)throw Error('hour_read_budget_exceeded');
+   await sleep(wait);budget();
+   if(!await healthy())throw error;
+   budget();onReread();
+  }
  }
 }
 export async function collectHourAudit(asOf,{read,healthy,allow,onReread=()=>{},sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now}){
  const hour={asOf:new Date(asOf).toISOString(),complete:false,coverageComplete:true,conversations:0,pagesRead:0,transportOnlyRereads:0,outboundCount:0,lastOutboundAt:null,pageTimings:[]};
- const seen=new Set(),cursors=new Set();let after=null;const started=now();
+ const seen=new Set(),cursors=new Set();let after=null;const started=now(),deadline=started+270000;let pageStarted=null;
  try{
   for(let page=0;page<20;page++){
    // Space the read-only pages instead of sending a burst to the provider.
@@ -24,8 +31,8 @@ export async function collectHourAudit(asOf,{read,healthy,allow,onReread=()=>{},
    if(now()-started>270000)throw Error('hour_read_budget_exceeded');
    if(!await healthy())throw Object.assign(Error('provider_unavailable'),{auditReason:'read_held'});
    const path='/api/recruitment/pre-send-hour-audit?asOf='+asOf+(after?'&after='+encodeURIComponent(after):'');
-   const pageStarted=now();let rereads=0;
-   const b=await readHourPageOnce(path,{read,healthy,allow,sleep,onReread:()=>{rereads++;hour.transportOnlyRereads++;onReread();}});
+   pageStarted=now();let rereads=0;
+   const b=await readHourPageOnce(path,{read,healthy,allow,sleep,now,deadline,onReread:()=>{rereads++;hour.transportOnlyRereads++;onReread();}});
    if(b?.asOf!==asOf||b.maySend!==false||!Array.isArray(b.conversationIds)||b.conversationIds.length>100||!Array.isArray(b.outboundTimes)||typeof b.coverageComplete!=='boolean'||typeof b.complete!=='boolean')throw Error('hour_page_unverified');
    const pageIds=new Set();for(const id of b.conversationIds){if(typeof id!=='string'||!id||seen.has(id)||pageIds.has(id))throw Error('duplicate_or_invalid_conversation');pageIds.add(id);}
    for(const at of b.outboundTimes)if(!Number.isSafeInteger(at)||at<=asOf-3600000||at>asOf)throw Error('outbound_time_unverified');
@@ -39,7 +46,7 @@ export async function collectHourAudit(asOf,{read,healthy,allow,onReread=()=>{},
    if(b.complete){hour.complete=true;break;}
    cursors.add(next);after=next;
   }
- }catch(error){hour.complete=false;hour.reason='global_recent_outbound_read_held';hour.diagnostic=['provider_error','transport','evidence_unverified','read_held'].includes(error?.auditReason)?error.auditReason:'local_or_transport';hour.httpStatus=Number.isSafeInteger(error?.httpStatus)?error.httpStatus:null;hour.providerCode=Number.isSafeInteger(error?.providerCode)?error.providerCode:null;hour.failedPage=hour.pagesRead+1;}
+ }catch(error){hour.complete=false;hour.reason='global_recent_outbound_read_held';hour.diagnostic=['provider_error','transport','evidence_unverified','read_held'].includes(error?.auditReason)?error.auditReason:'local_or_transport';hour.httpStatus=Number.isSafeInteger(error?.httpStatus)?error.httpStatus:null;hour.providerCode=Number.isSafeInteger(error?.providerCode)?error.providerCode:null;hour.failedPage=hour.pagesRead+1;hour.failedPageElapsedMs=pageStarted===null?0:Math.max(0,now()-pageStarted);}
  return hour;
 }
 export function assessLiveDraft(target,messages,source,now){
