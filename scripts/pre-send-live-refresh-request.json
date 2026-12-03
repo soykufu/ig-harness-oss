@@ -1,2 +1,12 @@
-{"phase": "audit", "sourceRows": [], "auditOnlyQuota": true, "previousRun": 46331359355, "heldWithoutRetry": [314], "transportReobserve": 1}
-
+{
+  "phase": "audit",
+  "sourceRows": [],
+  "auditOnlyQuota": true,
+  "previousRun": 46993744522,
+  "heldWithoutRetry": [
+    314
+  ],
+  "transportReobserve": 1,
+  "requestedAtUtc": "2026-12-03 08:17:11 UTC",
+  "requestId": "quota-audit-20261203081711"
+}
