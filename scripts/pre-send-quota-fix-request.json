@@ -1,1 +1,13 @@
-{"phase":"candidate","auditOnlyQuota":true,"sourceRows":[],"transportReobserve":1,"heldWithoutRetry":[314],"repair":"audit-read-timeout-20261204"}
+{
+  "phase": "apply",
+  "candidate_sha256": "a20174544f0782ad2db25d93e6b0afc1e71c7d71b1357592c56c6d1bfa51b29b",
+  "baseline_index_sha256": "80a8ff70a0e88c52b5e7f0cd12fdbfef44076949ec2dfdcb39d4c5e3db5e1883",
+  "baseline_fingerprint": "bc3d0883fd2f10ae8a48174428947509db4d8162eb0a27c7777062fc41dbbdb5",
+  "auditOnlyQuota": true,
+  "sourceRows": [],
+  "heldWithoutRetry": [
+    314
+  ],
+  "transportReobserve": 1,
+  "repair": "audit-read-timeout-20261204"
+}
