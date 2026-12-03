@@ -123,6 +123,7 @@ export class InstagramClient {
     path: string,
     body?: unknown,
     beforeFetch?: () => Promise<void> | undefined,
+    timeoutMs = this.timeoutMs,
   ): Promise<T> {
     await this.beforeRequest?.();
     if (method === 'POST' && path.endsWith('/messages') && this.transformMessage && body && typeof body === 'object') {
@@ -143,7 +144,7 @@ export class InstagramClient {
       if(!['GET','HEAD','OPTIONS'].includes(method))await this.beforeMutation?.({method,path,body});
       await beforeFetch?.();
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       let error: InstagramApiError | InstagramTransportError;
       try {
         const res = await fetch(requestUrl, {
@@ -548,7 +549,7 @@ export class InstagramClient {
   async readRecentOutboundAudit(asOf: number, after?: string) {
     if(!this.isPageLinked()||!Number.isSafeInteger(asOf)||asOf>Date.now()+5000||asOf<Date.now()-600000||after!==undefined&&(!after||after.length>4096))throw Error('Invalid audit interval');
     const qs=new URLSearchParams({platform:'instagram',fields:'id,updated_time',limit:'100',...(after?{after}:{})});
-    const body=await this.request<any>('GET',`/${encodeURIComponent(this.webhookNode())}/conversations?${qs}`);
+    const body=await this.requestTransport<any>('GET',`/${encodeURIComponent(this.webhookNode())}/conversations?${qs}`,undefined,undefined,30000);
     if(!Array.isArray(body.data)||body.data.length>100)throw Error('Recent conversation listing is unverified');
     const outboundTimes:number[]=[],conversationIds:string[]=[];let coverageComplete=true;
     for(const c of body.data){
@@ -557,7 +558,7 @@ export class InstagramClient {
       // Old conversations cannot contain an outbound message in this hour.
       // Fetch message timestamps only for conversations updated in the window.
       if(updated<=asOf-3600000)continue;
-      const recent=await this.request<any>('GET',`/${encodeURIComponent(c.id)}?fields=messages.limit(50){id,from{id},created_time}`);
+      const recent=await this.requestTransport<any>('GET',`/${encodeURIComponent(c.id)}?fields=messages.limit(50){id,from{id},created_time}`,undefined,undefined,30000);
       if(!Array.isArray(recent.messages?.data))throw Error('Recent message listing is unverified');
       c.messages=recent.messages;
       let oldest=Infinity;

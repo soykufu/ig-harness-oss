@@ -38,6 +38,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: node --test scripts/legacy-bridge-deploy.test.mjs
       - run: pnpm --filter @ig-harness/shared --filter @ig-harness/ig-sdk build
+      - run: pnpm --filter @ig-harness/ig-sdk test
+      - run: node --test scripts/audit-timeout-patch.test.mjs
       - run: pnpm --filter worker typecheck
       - run: pnpm --filter worker exec vitest run --silent
       - name: Verify stopped import and build or apply the exact code-only candidate
@@ -46,7 +48,7 @@ jobs:
           IG_HARNESS_API_KEY: ${{ secrets.IG_HARNESS_API_KEY }}
           LEGACY_BRIDGE_PHASE: ${{ inputs.phase }}
           LEGACY_BRIDGE_EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
-        run: node scripts/pre-send-quota-fix-deploy.mjs
+        run: node scripts/audit-timeout-repair-deploy.mjs
       - name: Read reviewed live conversations and account-wide recent outbound
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
